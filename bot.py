@@ -348,23 +348,17 @@ def valid_pairs(sub, regions):
     return [(regions[it["region"]], it["queue"]) for it in sub["items"] if it["region"] in regions]
 
 
-ROWS = [("Ніч", 0), ("Ранок", 6), ("День", 12), ("Вечір", 18)]
-
-
-def rich_table(day, cur_hour=None):
-    """Таблиця 4×6: світло є — жирне, немає — закреслене, поточна — підкреслена, ½ — світло пів години."""
+def rich_periods(iv, now_min=None):
+    """Таблиця-розклад: періоди доби зі світлом (💡) і без (🕯), поточний — жирним."""
     out = "<table compact>"
-    for name, start in ROWS:
-        out += f"<tr><th align='left'>{name}</th>"
-        for h in range(start, start + 6):
-            a, b = day.get(f"{h:02d}:00"), day.get(f"{h:02d}:30")
-            on = [x is not None and x != OFF for x in (a, b)]
-            txt = f"{h:02d}" + ("<sup>½</sup>" if on[0] != on[1] else "")
-            txt = f"<b>{txt}</b>" if any(on) else f"<s>{txt}</s>"
-            if h == cur_hour:
-                txt = f"<u>{txt}</u>"
-            out += f"<td align='center'>{txt}</td>"
-        out += "</tr>"
+    for a, b, off in iv:
+        dur = fmt_delta(timedelta(minutes=b - a))
+        cells = ["🕯" if off else "💡", f"{hm(a)} – {hm(b)}", dur]
+        cur = now_min is not None and a <= now_min < b
+        if cur:
+            cells = [cells[0], f"<b>{cells[1]}</b>", f"<b>{dur} · зараз</b>"]
+        out += (f"<tr><td align='center'>{cells[0]}</td><td align='left'>{cells[1]}</td>"
+                f"<td align='right'>{cells[2]}</td></tr>")
     return out + "</table>"
 
 
@@ -387,16 +381,14 @@ def rich_html(region, queue, now):
         if not day:
             continue
         iv = day_intervals(region, queue, d) or []
-        offs = [x for x in iv if x[2]]
-        total = sum(b - a for a, b, _ in offs)
-        ranges = " · ".join(f"{hm(a)}–{hm(b)}" for a, b, _ in offs) or "відключень немає"
-        summary = f"без світла {fmt_delta(timedelta(minutes=total))}" if offs else "світло весь день"
-        block = rich_table(day, now.hour if off == 0 else None) + f"<p>Без світла: <b>{ranges}</b></p>"
+        total = sum(b - a for a, b, o in iv if o)
+        summary = f"без світла {fmt_delta(timedelta(minutes=total))}" if total else "світло весь день"
+        block = rich_periods(iv, now.hour * 60 + now.minute if off == 0 else None)
         if off == 0:
-            body += block
+            body += f"<p>Сьогодні · {summary}</p>" + block
         else:
             body += f"<details><summary>Завтра, {d.day} {MONTHS[d.month - 1]} · {summary}</summary>{block}</details>"
-    return head + top + body + "<footer><b>Жирне</b> — світло є · <s>закреслене</s> — немає · <u>підкреслене</u> — зараз</footer>"
+    return head + top + body
 
 
 def send_rich(chat_id, region, queue, now):
