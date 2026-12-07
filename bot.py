@@ -528,16 +528,40 @@ def my_keyboard(sub, regions):
 LEADS = [0, 5, 10, 15, 30, 60, 120]   # 0 — у момент зміни
 MORNING = [6, 7, 8, 9]
 CFG_KEYS = {"off": "Перед вимкненням", "on": "Перед увімкненням",
-            "chg": "Зміни графіка", "tmr": "Графік на завтра", "night": "Вночі без звуку"}
+            "chg": "Зміни графіка", "tmr": "Графік на завтра"}
+NIGHT_MODES = {"off": "Як удень", "silent": "Без звуку", "mute": "Не писати"}
 
 
 def cfg(sub):
     c = sub.setdefault("cfg", {})
-    for k in ("off", "on", "chg", "tmr", "night"):
+    for k in ("off", "on", "chg", "tmr"):
         c.setdefault(k, True)
     c.setdefault("leads", [LEAD_MIN])
     c.setdefault("morning", None)
+    if "nmode" not in c:  # міграція: раніше було просто «вночі без звуку» так/ні
+        c["nmode"] = "silent" if c.pop("night", True) else "off"
+    c.setdefault("nfrom", 23 * 60)
+    c.setdefault("nto", 7 * 60)
     return c
+
+
+def is_night(c, now):
+    a, b, m = c["nfrom"], c["nto"], now.hour * 60 + now.minute
+    if c["nmode"] == "off" or a == b:
+        return False
+    return a <= m < b if a < b else (m >= a or m < b)
+
+
+def night_span(c):
+    return f"{hm(c['nfrom'])}–{hm(c['nto'])}"
+
+
+def night_line(c):
+    if c["nmode"] == "silent":
+        return f"Вночі ({night_span(c)}) — без звуку."
+    if c["nmode"] == "mute":
+        return f"Вночі ({night_span(c)}) мовчу. Що змінилось у графіку — покажу, коли прокинешся."
+    return "Вночі пишу так само, як удень."
 
 
 def lead_label(m):
@@ -563,8 +587,7 @@ def settings_summary(sub):
         line += "\nЩе скажу, " + " і ".join(extra) + "."
     if c["morning"] is not None:
         line += f"\nЩоранку о {c['morning']:02d}:00 — графік на день."
-    if c["night"]:
-        line += "\nВночі (23–07) — без звуку."
+    line += "\n" + night_line(c)
     if not sub.get("active", True):
         line += "\n\nЗараз я на паузі."
     return line
@@ -594,7 +617,9 @@ def settings_keyboard(sub):
             [{"text": "Графік щоранку", "callback_data": "noop"}],
             [btn("Ні", c["morning"] is None, "s:m:-")]
             + [btn(f"{h}:00", c["morning"] == h, f"s:m:{h}") for h in MORNING],
-            [tog("night")],
+            [{"text": "Ніч: " + (NIGHT_MODES[c["nmode"]].lower() + " · " + night_span(c)
+                                 if c["nmode"] != "off" else "як удень") + "  ›",
+              "callback_data": "s:night"}],
             [{"text": "Мої черги", "callback_data": "my"},
              {"text": "Пауза" if sub.get("active", True) else "Увімкнути", "callback_data": "s:p"}]]
 
@@ -613,8 +638,8 @@ def short_summary(sub):
         line = f"Квакну за {join_and(times)} до {obj}" + (" і в момент" if 0 in c["leads"] else "")
     else:
         line = f"Квакну в момент {obj}"
-    if c["night"] and line.startswith("Квакну"):
-        line += " · вночі тихо"
+    if line.startswith("Квакну") and c["nmode"] != "off":
+        line += f" · {night_span(c)} " + ("тихо" if c["nmode"] == "silent" else "мовчу")
     return line
 
 
@@ -622,6 +647,34 @@ def card_keyboard():
     return [[{"text": "Оновити", "callback_data": "now"},
              {"text": "Мої черги", "callback_data": "my"},
              {"text": "Сповіщення", "callback_data": "settings"}]]
+
+
+def night_text(sub):
+    c = cfg(sub)
+    return ("<b>Ніч</b>\n" + night_line(c) + "\n\n"
+            "<i>Без звуку</i> — повідомлення приходять, але телефон мовчить.\n"
+            "<i>Не писати</i> — попередження пропускаю, а зміни графіка надішлю після ночі.")
+
+
+def night_keyboard(sub):
+    c = cfg(sub)
+
+    def btn(text, on, data):
+        b = {"text": ("✓ " if on else "") + text, "callback_data": data}
+        if on:
+            b["style"] = "success"
+        return b
+
+    rows = [[btn(t, c["nmode"] == k, f"s:nm:{k}") for k, t in NIGHT_MODES.items()]]
+    if c["nmode"] != "off":
+        for key, name in (("nfrom", "З"), ("nto", "До")):
+            rows.append([{"text": "−1 год", "callback_data": f"s:nt:{key}:-60"},
+                         {"text": "−30", "callback_data": f"s:nt:{key}:-30"},
+                         {"text": f"{name} {hm(c[key])}", "callback_data": "noop"},
+                         {"text": "+30", "callback_data": f"s:nt:{key}:30"},
+                         {"text": "+1 год", "callback_data": f"s:nt:{key}:60"}])
+    rows.append([{"text": "‹ Назад", "callback_data": "s:back"}])
+    return rows
 
 
 def help_text(sub):
@@ -773,7 +826,16 @@ def handle_callback(cq, subs, regions, now):
         elif kind == "p":
             sub["active"] = not sub.get("active", True)
             toast = "Квакатиму" if sub["active"] else "Мовчу, поки не ввімкнеш"
-        edit(chat_id, mid, settings_keyboard(sub), settings_text(sub))
+        elif kind == "nm" and val in NIGHT_MODES:
+            c["nmode"] = val
+        elif kind == "nt":
+            key, _, d = val.partition(":")
+            if key in ("nfrom", "nto") and d.lstrip("-").isdigit():
+                c[key] = (c[key] + int(d)) % 1440
+        if kind in ("night", "nm", "nt"):
+            edit(chat_id, mid, night_keyboard(sub), night_text(sub))
+        else:
+            edit(chat_id, mid, settings_keyboard(sub), settings_text(sub))
     elif data == "regions":
         edit(chat_id, mid, region_keyboard(regions, sub), "Яка область?")
     elif data.startswith("r:"):
@@ -845,6 +907,8 @@ def notify(state, regions, now):
         if not sub.get("active", True):
             continue
         c = cfg(sub)
+        night = is_night(c, now)
+        muted = night and c["nmode"] == "mute"
         changed_pairs, appeared_pairs, warnings = [], [], []
         for it in sub["items"]:
             if it["region"] not in regions:
@@ -860,6 +924,8 @@ def notify(state, regions, now):
                 if c["tmr"]:
                     appeared_pairs.append((region, queue))
             it["hash"] = h
+            if muted:
+                continue  # вночі в режимі «не писати» попередження пропускаємо
 
             # 2) попередження перед зміною: кожен обраний час — окремо; якщо кілька «проспали» —
             #    одне повідомлення, а не пачка
@@ -876,9 +942,22 @@ def notify(state, regions, now):
 
         morning = (c["morning"] is not None and now.hour == c["morning"]
                    and sub.get("morning_sent") != today and sub["items"])
+        # «не писати»: зміни графіка відкладаємо до кінця ночі
+        if muted:
+            pend = sub.setdefault("pending", [])
+            for region, queue in changed_pairs + appeared_pairs:
+                if [region["cpu"], queue] not in pend:
+                    pend.append([region["cpu"], queue])
+            changed_pairs, appeared_pairs = [], []
+        night_news = []
+        if not muted and sub.get("pending"):
+            night_news = [(regions[cpu], q) for cpu, q in sub.pop("pending") if cpu in regions
+                          and (regions[cpu], q) not in changed_pairs + appeared_pairs]
         try:
-            SILENT = c["night"] and (now.hour >= 23 or now.hour < 7)
+            SILENT = night and c["nmode"] == "silent"
             results = []
+            if night_news:
+                results.append(send_grid_cards(chat_id, night_news, now, "<b>За ніч графік змінився</b>", sub))
             if warnings:
                 results.append(send(chat_id, "\n\n".join(warnings)))
             if changed_pairs:
