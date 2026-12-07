@@ -348,6 +348,62 @@ def valid_pairs(sub, regions):
     return [(regions[it["region"]], it["queue"]) for it in sub["items"] if it["region"] in regions]
 
 
+ROWS = [("Ніч", 0), ("Ранок", 6), ("День", 12), ("Вечір", 18)]
+
+
+def rich_table(day, cur_hour=None):
+    """Таблиця 4×6: години зі світлом — під маркером, поточна — жирна й підкреслена, ½ — світло пів години."""
+    out = "<table compact>"
+    for name, start in ROWS:
+        out += f"<tr><th align='left'>{name}</th>"
+        for h in range(start, start + 6):
+            a, b = day.get(f"{h:02d}:00"), day.get(f"{h:02d}:30")
+            on = [x is not None and x != OFF for x in (a, b)]
+            txt = f"{h:02d}" + ("<sup>½</sup>" if on[0] != on[1] else "")
+            if any(on):
+                txt = f"<mark>{txt}</mark>"
+            if h == cur_hour:
+                txt = f"<b><u>{txt}</u></b>"
+            out += f"<td align='center'>{txt}</td>"
+        out += "</tr>"
+    return out + "</table>"
+
+
+def rich_html(region, queue, now):
+    cur, nxt = current_and_next(region, queue, now)
+    head = f"<p>{html_escape(short_name(region))} · черга {html_escape(queue)}</p>"
+    if cur is None:
+        top = "<h2>Графіка немає</h2>"
+    elif nxt is None:
+        top = f"<h2>{'Світла немає' if cur else 'Світло є'}</h2><p>До кінця графіка без змін</p>"
+    else:
+        when = "опівночі" if nxt.hour == 0 and nxt.minute == 0 else \
+            ("завтра о " if nxt.date() != now.date() else "о ") + f"{nxt:%H:%M}"
+        top = (f"<h2>{'Світло буде' if cur else 'Світло вимкнуть'} {when}</h2>"
+               f"<p>Зараз {'світла немає' if cur else 'світло є'} · ще {fmt_delta(nxt - now)}</p>")
+    body = ""
+    for off in (0, 1):
+        d = (now + timedelta(days=off)).date()
+        day = slots(region, queue, d.isoformat())
+        if not day:
+            continue
+        iv = day_intervals(region, queue, d) or []
+        offs = [x for x in iv if x[2]]
+        total = sum(b - a for a, b, _ in offs)
+        ranges = " · ".join(f"{hm(a)}–{hm(b)}" for a, b, _ in offs) or "відключень немає"
+        summary = f"без світла {fmt_delta(timedelta(minutes=total))}" if offs else "світло весь день"
+        block = rich_table(day, now.hour if off == 0 else None) + f"<p>Без світла: <b>{ranges}</b></p>"
+        if off == 0:
+            body += block
+        else:
+            body += f"<details><summary>Завтра, {d.day} {MONTHS[d.month - 1]} · {summary}</summary>{block}</details>"
+    return head + top + body
+
+
+def send_rich(chat_id, region, queue, now):
+    return tg("sendRichMessage", chat_id=chat_id, rich_message={"html": rich_html(region, queue, now)})
+
+
 def widget_test(chat_id, sub, regions, now):
     """Діагностика: шлемо віджети від найпростішого до нашого і звітуємо, що пройшло."""
     pairs = valid_pairs(sub, regions)
@@ -505,6 +561,14 @@ def handle_message(msg, subs, regions, now):
     elif text == "/stop":
         sub["active"] = False
         send(chat_id, "Мовчу. /start — і я знову на зв'язку.")
+    elif text == "/rich":
+        pairs = valid_pairs(sub, regions)
+        if not pairs:
+            send(chat_id, "Спершу обери чергу — /start")
+        for region, queue in pairs:
+            r = send_rich(chat_id, region, queue, now)
+            if not r.get("ok"):
+                send(chat_id, "Rich message не пройшов: " + html_escape(str(r.get("description"))))
     elif text == "/widgettest":
         widget_test(chat_id, sub, regions, now)
     elif text in ("/now", "/графік", "/today"):
