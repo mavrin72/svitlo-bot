@@ -315,6 +315,7 @@ def send_grid_cards(chat_id, pairs, now, caption=""):
     for region, queue in pairs:
         r = send_widget(chat_id, region, queue, now)
         if not r.get("ok") and r.get("error_code") != 403:  # клієнт/сервер без віджетів — кнопкова сітка
+            print(f"sendWidget failed: {r.get('error_code')} {r.get('description')}")
             text, kb = grid_card(region, queue, now)
             r = send(chat_id, text, kb)
     return r
