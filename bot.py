@@ -13,6 +13,7 @@
 """
 
 import hashlib
+import hmac
 from html import escape as html_escape
 import json
 import os
@@ -31,6 +32,7 @@ DATA_URL = os.environ.get(
     "https://raw.githubusercontent.com/chaichuk/UA-power-outages-monitor/main/artifacts/last-message.json",
 )
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
+ADMIN_KEY = os.environ.get("ADMIN_KEY", "")  # секрет репозиторію: «/admin <ключ>» робить чат адмінським
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 LEAD_MIN = int(os.environ.get("LEAD_MINUTES", "30"))  # за скільки хвилин попереджати
 DEFAULT_REGION = os.environ.get("DEFAULT_REGION", "khmelnytska-oblast")
@@ -690,9 +692,18 @@ COMMANDS = [{"command": "now", "description": "Графік"},
             {"command": "stop", "description": "Помовчати"}]
 
 
-def setup_bot():
+def admin_menu(chat_id):
+    """Команду /stats бачить у меню лише адмінський чат."""
+    tg("setMyCommands", commands=COMMANDS + [{"command": "stats", "description": "Хто користується"}],
+       scope={"type": "chat", "chat_id": int(chat_id)})
+
+
+def setup_bot(state=None):
     """Меню команд і опис бота — дешево, тож просто ставимо на кожному запуску."""
     tg("setMyCommands", commands=COMMANDS)
+    for cid, sub in (state or {}).get("subs", {}).items():
+        if sub.get("admin"):
+            admin_menu(cid)
     tg("setMyShortDescription", short_description="Квакну, коли зникне й повернеться світло.")
     tg("setMyDescription", description="Електрожаба сидить на стовпі й знає графіки відключень. "
                                        "Обери чергу — і я попереджу перед кожною зміною.")
@@ -739,12 +750,77 @@ def handle_updates(state, regions, now, wait=0):
             print(f"update {upd.get('update_id')} failed: {e!r}")
 
 
+def remember(sub, user, now):
+    """Ім'я й час останньої активності — лише для /stats адміна, у логи не потрапляє."""
+    if user:
+        sub["who"] = {"name": " ".join(x for x in (user.get("first_name"), user.get("last_name")) if x),
+                      "user": user.get("username") or ""}
+    sub["seen"] = now.isoformat(timespec="minutes")
+
+
+def ago(iso, now):
+    if not iso:
+        return "давно"
+    try:
+        m = int((now - datetime.fromisoformat(iso)).total_seconds() // 60)
+    except ValueError:
+        return "давно"
+    if m < 2:
+        return "щойно"
+    if m < 60:
+        return f"{m} хв тому"
+    if m < 48 * 60:
+        return f"{m // 60} год тому"
+    return f"{m // 1440} дн тому"
+
+
+def stats_text(subs, regions, now):
+    people = [(cid, s) for cid, s in subs.items() if s.get("items") or s.get("who")]
+    people.sort(key=lambda x: x[1].get("seen") or "", reverse=True)
+    active = sum(1 for _, s in people if s.get("active", True) and s.get("items"))
+    out = [f"<b>Люди · {len(people)}</b>", f"активні {active} · на паузі чи без черг {len(people) - active}", ""]
+    popular = {}
+    for n, (cid, s) in enumerate(people, 1):
+        who = s.get("who") or {}
+        name = html_escape(who.get("name") or "без імені")
+        if who.get("user"):
+            name += f" @{html_escape(who['user'])}"
+        flag = "" if s.get("active", True) else " · пауза"
+        out.append(f"{n}. <b>{name}</b> — {ago(s.get('seen'), now)}{flag}")
+        for it in s.get("items", []):
+            out.append("    " + html_escape(item_name(it, regions)))
+            key = item_name({"region": it["region"], "queue": it["queue"]}, regions)
+            popular[key] = popular.get(key, 0) + 1
+        if s.get("items"):
+            out.append("    <i>" + html_escape(short_summary(s)) + "</i>")
+    if popular:
+        out += ["", "<b>Черги</b>"] + [f"{k} — {v}" for k, v in sorted(popular.items(), key=lambda x: -x[1])[:8]]
+    return "\n".join(out)
+
+
 def handle_message(msg, subs, regions, now):
     chat_id = str(msg["chat"]["id"])
     text = (msg.get("text") or "").strip().split("@")[0].lower()
     sub = get_sub(subs, chat_id)
+    remember(sub, msg.get("from"), now)
 
     raw = (msg.get("text") or "").strip()
+    # прихована адмінка: без правильного ключа бот відповідає, як на будь-який незнайомий текст
+    if raw.lower().startswith("/admin"):
+        key = raw[6:].strip()
+        if ADMIN_KEY and key and hmac.compare_digest(key, ADMIN_KEY):
+            tg("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])  # ключ не лишаємо в чаті
+            for s in subs.values():
+                s.pop("admin", None)
+            sub["admin"] = True
+            admin_menu(chat_id)
+            send(chat_id, "Ква. Тепер /stats — твоя. Іншим її не видно.")
+        else:
+            send(chat_id, help_text(sub))
+        return
+    if text == "/stats" and sub.get("admin"):
+        send(chat_id, stats_text(subs, regions, now))
+        return
     rn = sub.pop("rename", None)
     ri = find_item(sub, *rn) if rn else None
     if ri is not None and raw and not raw.startswith("/"):
@@ -799,6 +875,7 @@ def handle_callback(cq, subs, regions, now):
     mid = cq["message"]["message_id"]
     data = cq.get("data", "")
     sub = get_sub(subs, chat_id)
+    remember(sub, cq.get("from"), now)
     toast = None
 
     if data == "noop":
@@ -1004,7 +1081,7 @@ def main():
         # довгий режим: слухаємо Telegram у реальному часі (long polling)
         deadline = time.time() + loop_min * 60
         last_notify = last_data = last_check = time.time()
-        setup_bot()
+        setup_bot(state)
         notify(state, regions, datetime.now(TZ))
         while time.time() < deadline:
             handle_updates(state, regions, datetime.now(TZ), wait=25)
