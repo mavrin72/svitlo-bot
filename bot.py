@@ -4,10 +4,10 @@
   1. забирає нові повідомлення/кнопки з Telegram (getUpdates) і відповідає на них;
   2. завантажує актуальні графіки;
   3. надсилає підписникам попередження перед вимкненням/увімкненням
-     і повідомлення, якщо графік змінився.
+     і картку з графіком, якщо він змінився або з'явився на завтра.
 
-Стан (підписники, що вже надіслано) зберігається в state.json,
-між запусками його переносить actions/cache.
+Кожен користувач може підписатися на кілька черг у різних областях.
+Стан зберігається в state.json, між запусками його переносить actions/cache.
 
 Джерело даних: агрегатор https://github.com/chaichuk/UA-power-outages-monitor
 """
@@ -16,10 +16,14 @@ import hashlib
 import json
 import os
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
+
+import render
 
 DATA_URL = os.environ.get(
     "DATA_URL",
@@ -29,6 +33,8 @@ TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 LEAD_MIN = int(os.environ.get("LEAD_MINUTES", "30"))  # за скільки хвилин попереджати
 DEFAULT_REGION = os.environ.get("DEFAULT_REGION", "khmelnytska-oblast")
+MAX_ITEMS = 12        # максимум черг на одного користувача
+PER_IMAGE = 4         # скільки черг малювати на одній картинці
 TZ = ZoneInfo("Europe/Kyiv")
 
 OFF = 2  # у джерелі: 1 — світло є, 2 — світла немає
@@ -36,21 +42,30 @@ OFF = 2  # у джерелі: 1 — світло є, 2 — світла нема
 
 # ---------------------------------------------------------------- Telegram
 
-def tg(method, **params):
-    if not TOKEN:
-        print(f"[dry-run] {method}: {json.dumps(params, ensure_ascii=False)[:300]}")
-        return {"ok": True, "result": []}
-    data = urllib.parse.urlencode(
-        {k: json.dumps(v) if isinstance(v, (dict, list)) else v for k, v in params.items()}
-    ).encode()
-    req = urllib.request.Request(f"https://api.telegram.org/bot{TOKEN}/{method}", data=data)
+def _post(method, data, headers=None):
+    req = urllib.request.Request(f"https://api.telegram.org/bot{TOKEN}/{method}", data=data,
+                                 headers=headers or {})
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with urllib.request.urlopen(req, timeout=60) as r:
             return json.load(r)
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors="replace")
         print(f"Telegram {method} error {e.code}: {body}")
         return {"ok": False, "error_code": e.code, "description": body}
+    except urllib.error.URLError as e:
+        print(f"Telegram {method} network error: {e.reason}")
+        return {"ok": False}
+
+
+def tg(method, **params):
+    if not TOKEN:
+        print(f"[dry-run] {method}: {json.dumps(params, ensure_ascii=False)[:300]}")
+        return {"ok": True, "result": []}
+    data = urllib.parse.urlencode(
+        {k: json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
+         for k, v in params.items()}
+    ).encode()
+    return _post(method, data)
 
 
 def send(chat_id, text, keyboard=None):
@@ -59,6 +74,31 @@ def send(chat_id, text, keyboard=None):
     if keyboard:
         params["reply_markup"] = {"inline_keyboard": keyboard}
     return tg("sendMessage", **params)
+
+
+def send_photo(chat_id, png, caption=""):
+    if not TOKEN:
+        path = f"/tmp/dry_{chat_id}_{uuid.uuid4().hex[:6]}.png"
+        with open(path, "wb") as f:
+            f.write(png)
+        print(f"[dry-run] sendPhoto -> {path}: {caption[:200]}")
+        return {"ok": True}
+    boundary = uuid.uuid4().hex
+    fields = {"chat_id": str(chat_id), "caption": caption, "parse_mode": "HTML"}
+    body = b""
+    for k, v in fields.items():
+        body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").encode()
+    body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"svitlo.png\"\r\n"
+             f"Content-Type: image/png\r\n\r\n").encode() + png + f"\r\n--{boundary}--\r\n".encode()
+    return _post("sendPhoto", body, {"Content-Type": f"multipart/form-data; boundary={boundary}"})
+
+
+def edit(chat_id, message_id, keyboard, text=None):
+    if text is not None:
+        return tg("editMessageText", chat_id=chat_id, message_id=message_id, text=text,
+                  parse_mode="HTML", reply_markup={"inline_keyboard": keyboard})
+    return tg("editMessageReplyMarkup", chat_id=chat_id, message_id=message_id,
+              reply_markup={"inline_keyboard": keyboard})
 
 
 # ---------------------------------------------------------------- дані
@@ -74,36 +114,12 @@ def slots(region, queue, date):
     return region.get("schedule", {}).get(queue, {}).get(date)
 
 
-def intervals(day):
-    """Список (початок, кінець) відключень за добу."""
-    out, start = [], None
-    for t in sorted(day) + ["24:00"]:
-        off = day.get(t) == OFF
-        if off and start is None:
-            start = t
-        elif not off and start is not None:
-            out.append((start, t))
-            start = None
-    return out
+def short_name(region):
+    return region["name_ua"].replace(" область", " обл.")
 
 
-def hours_off(day):
-    return sum(1 for v in day.values() if v == OFF) / 2
-
-
-def fmt_h(h):
-    return f"{h:g}"
-
-
-def day_text(region, queue, date, title):
-    day = slots(region, queue, date)
-    if not day:
-        return f"<b>{title}</b>: графіка ще немає, ква 🤷"
-    iv = intervals(day)
-    if not iv:
-        return f"<b>{title}</b>: відключень немає, квакаю від щастя 🎉"
-    lines = "\n".join(f"  🔴 {a}–{b}" for a, b in iv)
-    return f"<b>{title}</b> (без світла {fmt_h(hours_off(day))} год):\n{lines}"
+def label(region, queue):
+    return f"{short_name(region)}, черга {queue}"
 
 
 def timeline(region, queue, now):
@@ -122,9 +138,8 @@ def timeline(region, queue, now):
 
 def current_and_next(region, queue, now):
     """(зараз_без_світла, час_наступної_зміни або None)."""
-    tl = timeline(region, queue, now)
     cur = None
-    for ts, off in tl:
+    for ts, off in timeline(region, queue, now):
         if ts <= now:
             cur = off
         elif cur is not None and off != cur:
@@ -138,30 +153,6 @@ def fmt_delta(delta):
     return f"{h} год {m:02d} хв" if h else f"{m} хв"
 
 
-def status_text(region, queue, now):
-    cur, nxt = current_and_next(region, queue, now)
-    if cur is None:
-        return "Ква… немає даних на зараз 🐸"
-    icon = "🌑 Світла зараз немає — я тьмяна й сумна" if cur else "💚 Світло зараз є — я світюся!"
-    if nxt:
-        what = "увімкнуть" if cur else "вимкнуть"
-        when = nxt.strftime("%H:%M") + ("" if nxt.date() == now.date() else " (завтра)")
-        return f"{icon}\n⏱ {what} о {when} — через {fmt_delta(nxt - now)}"
-    return icon
-
-
-def full_text(region, queue, now):
-    today = now.date()
-    tomorrow = today + timedelta(days=1)
-    emergency = "\n🚨 <b>Ква-тривога! Діють аварійні відключення — графік може не виконуватись</b>" if region.get("emergency") else ""
-    return (
-        f"🐸⚡ <b>{region['name_ua']}, черга {queue}</b>{emergency}\n\n"
-        f"{status_text(region, queue, now)}\n\n"
-        f"{day_text(region, queue, today.isoformat(), 'Сьогодні ' + today.strftime('%d.%m'))}\n\n"
-        f"{day_text(region, queue, tomorrow.isoformat(), 'Завтра ' + tomorrow.strftime('%d.%m'))}"
-    )
-
-
 def sched_hash(region, queue, now):
     """{дата: хеш графіка} для сьогодні й завтра (лише дати, для яких графік є)."""
     res = {}
@@ -173,28 +164,97 @@ def sched_hash(region, queue, now):
     return res
 
 
-# ---------------------------------------------------------------- клавіатури
-
-def region_keyboard(regions):
-    btns = [{"text": r["name_ua"], "callback_data": f"r:{cpu}"} for cpu, r in regions.items()]
-    return [btns[i:i + 2] for i in range(0, len(btns), 2)]
+def card(pairs, now):
+    return render.render(pairs, now, current_and_next, slots)
 
 
-def queue_keyboard(region_cpu, region):
-    qs = sorted(region.get("schedule", {}).keys(), key=lambda q: [int(x) for x in q.split(".")])
-    btns = [{"text": q, "callback_data": f"q:{region_cpu}:{q}"} for q in qs]
-    rows = [btns[i:i + 4] for i in range(0, len(btns), 4)]
-    rows.append([{"text": "↩️ Інше болото (область)", "callback_data": "regions"}])
+# ---------------------------------------------------------------- підписки
+
+def get_sub(subs, chat_id):
+    sub = subs.get(chat_id)
+    if sub is None:
+        sub = subs[chat_id] = {"active": True, "items": []}
+    if "items" not in sub:  # міграція зі старого формату (одна черга)
+        old = sub
+        sub = subs[chat_id] = {"active": old.get("active", True), "items": []}
+        if old.get("region"):
+            sub["items"].append({"region": old["region"], "queue": old["queue"],
+                                 "hash": {}, "notified": old.get("notified", [])})
+    return sub
+
+
+def find_item(sub, cpu, queue):
+    for i, it in enumerate(sub["items"]):
+        if it["region"] == cpu and it["queue"] == queue:
+            return i
+    return None
+
+
+def valid_pairs(sub, regions):
+    return [(regions[it["region"]], it["queue"]) for it in sub["items"] if it["region"] in regions]
+
+
+def send_cards(chat_id, sub, regions, now, caption=""):
+    pairs = valid_pairs(sub, regions)
+    if not pairs:
+        return send(chat_id, "Ква? Ти ще не обрав жодної черги — тисни /start")
+    r = None
+    for i in range(0, len(pairs), PER_IMAGE):
+        r = send_photo(chat_id, card(pairs[i:i + PER_IMAGE], now), caption if i == 0 else "")
+    return r
+
+
+# ---------------------------------------------------------------- клавіатури й тексти
+
+def region_keyboard(regions, sub):
+    mine = {it["region"] for it in sub["items"]}
+    btns = [{"text": ("✅ " if cpu in mine else "") + short_name(r), "callback_data": f"r:{cpu}"}
+            for cpu, r in regions.items()]
+    rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
+    rows.append([{"text": "✅ Готово", "callback_data": "done"}])
     return rows
 
 
-MAIN_HELP = (
+def queue_keyboard(cpu, region, sub):
+    qs = sorted(region.get("schedule", {}).keys(), key=lambda q: [int(x) for x in q.split(".")])
+    btns = [{"text": ("✅ " if find_item(sub, cpu, q) is not None else "") + q,
+             "callback_data": f"t:{cpu}:{q}"} for q in qs]
+    rows = [btns[i:i + 4] for i in range(0, len(btns), 4)]
+    rows.append([{"text": "↩️ Інша область", "callback_data": "regions"},
+                 {"text": "✅ Готово", "callback_data": "done"}])
+    return rows
+
+
+def item_name(it, regions):
+    return label(regions[it["region"]], it["queue"]) if it["region"] in regions else f"{it['region']}, {it['queue']}"
+
+
+def my_text(sub, regions, hint=True):
+    if not sub["items"]:
+        return "Ти ще не стежиш за жодною чергою 🐸\nДодай свою — і квакатиму тобі перед вимкненнями."
+    lines = "\n".join(f"• {item_name(it, regions)}" for it in sub["items"])
+    muted = "" if sub.get("active", True) else "\n\n🤐 Сповіщення зараз вимкнені — /start, щоб увімкнути"
+    tail = "\n\nНатисни ❌, щоб прибрати чергу." if hint else ""
+    return "🐸 <b>Твої черги:</b>\n" + lines + muted + tail
+
+
+def my_keyboard(sub, regions):
+    rows = [[{"text": f"❌ {item_name(it, regions)}", "callback_data": f"d:{i}"}]
+            for i, it in enumerate(sub["items"])]
+    rows.append([{"text": "➕ Додати чергу", "callback_data": "regions"}])
+    if sub["items"]:
+        rows.append([{"text": "🖼 Показати графік", "callback_data": "done"}])
+    return rows
+
+
+HELP = (
     "Що я вмію, ква:\n"
-    "/now — графік на сьогодні й завтра\n"
-    "/queue — змінити область чи чергу\n"
+    "/now — картинка з графіком усіх твоїх черг\n"
+    "/my — твої черги: додати чи прибрати\n"
     "/stop — я замовкну 🤐\n\n"
-    f"Квакну тобі за ~{LEAD_MIN} хв до вимкнення й увімкнення світла "
-    "і скажу, якщо обленерго перепише графік.\n"
+    "Можна стежити за кількома чергами в різних областях — своєю, батьківською, дачею 🏡\n"
+    f"Квакну за ~{LEAD_MIN} хв до вимкнення й увімкнення світла "
+    "і надішлю новий графік, якщо обленерго його перепише.\n"
     "<i>Я жаба, сиджу на стовпі й прокидаюсь раз на 10–15 хв — тож відповідаю не миттєво 🐸💤</i>"
 )
 
@@ -223,83 +283,127 @@ def handle_updates(state, regions, now):
 def handle_message(msg, subs, regions, now):
     chat_id = str(msg["chat"]["id"])
     text = (msg.get("text") or "").strip().split("@")[0].lower()
-    sub = subs.get(chat_id)
+    sub = get_sub(subs, chat_id)
 
-    if text in ("/start", "/queue"):
-        if DEFAULT_REGION in regions and text == "/start":
-            send(chat_id, f"Ква! Я Електрожаба 🐸⚡\nСиджу на стовпі й знаю всі графіки. Обери свою чергу ({regions[DEFAULT_REGION]['name_ua']}):",
-                 queue_keyboard(DEFAULT_REGION, regions[DEFAULT_REGION]))
+    if text == "/start":
+        sub["active"] = True
+        if sub["items"]:
+            send(chat_id, "Ква! Я знову на зв'язку 🐸⚡\n\n" + my_text(sub, regions), my_keyboard(sub, regions))
+        elif DEFAULT_REGION in regions:
+            send(chat_id,
+                 "Ква! Я <b>Електрожаба</b> 🐸⚡\nСиджу на стовпі й знаю всі графіки відключень.\n\n"
+                 f"Обери свою чергу ({regions[DEFAULT_REGION]['name_ua']}). "
+                 "Можна кілька — і з інших областей теж:",
+                 queue_keyboard(DEFAULT_REGION, regions[DEFAULT_REGION], sub))
         else:
-            send(chat_id, "З якого ти болота? Обери область 🐸", region_keyboard(regions))
+            send(chat_id, "З якого ти болота? Обери область 🐸", region_keyboard(regions, sub))
+    elif text in ("/my", "/queue", "/черги"):
+        send(chat_id, my_text(sub, regions), my_keyboard(sub, regions))
     elif text == "/stop":
-        if sub:
-            sub["active"] = False
+        sub["active"] = False
         send(chat_id, "Ква. Замовкаю 🤐 Скучатиму. Щоб я знову квакала — /start")
     elif text in ("/now", "/графік", "/today"):
-        if sub and sub["region"] in regions:
-            send(chat_id, full_text(regions[sub["region"]], sub["queue"], now))
-        else:
-            send(chat_id, "Ква? Я ще не знаю твою чергу — тисни /start")
+        send_cards(chat_id, sub, regions, now)
     else:
-        send(chat_id, MAIN_HELP)
+        send(chat_id, HELP)
 
 
 def handle_callback(cq, subs, regions, now):
     chat_id = str(cq["message"]["chat"]["id"])
+    mid = cq["message"]["message_id"]
     data = cq.get("data", "")
-    tg("answerCallbackQuery", callback_query_id=cq["id"])
+    sub = get_sub(subs, chat_id)
+    toast = None
+
     if data == "regions":
-        send(chat_id, "З якого ти болота? Обери область 🐸", region_keyboard(regions))
+        edit(chat_id, mid, region_keyboard(regions, sub), "З якого болота? Обери область 🐸")
     elif data.startswith("r:"):
         cpu = data[2:]
         if cpu in regions:
-            send(chat_id, f"{regions[cpu]['name_ua']} — яка твоя черга?", queue_keyboard(cpu, regions[cpu]))
-    elif data.startswith("q:"):
+            edit(chat_id, mid, queue_keyboard(cpu, regions[cpu], sub),
+                 f"<b>{regions[cpu]['name_ua']}</b> — обери черги (можна кілька):")
+    elif data.startswith("t:"):
         _, cpu, queue = data.split(":", 2)
-        if cpu not in regions:
-            return
-        region = regions[cpu]
-        subs[chat_id] = {"region": cpu, "queue": queue, "active": True,
-                         "hash": sched_hash(region, queue, now), "notified": []}
-        send(chat_id, "✅ Ква! Тепер я стежу за твоєю чергою 🐸\n\n" + full_text(region, queue, now) + "\n\n" + MAIN_HELP)
+        if cpu in regions:
+            i = find_item(sub, cpu, queue)
+            if i is not None:
+                sub["items"].pop(i)
+                toast = f"Прибрала чергу {queue}"
+            elif len(sub["items"]) >= MAX_ITEMS:
+                toast = f"Ква, більше {MAX_ITEMS} черг не потягну 😅"
+            else:
+                sub["items"].append({"region": cpu, "queue": queue,
+                                     "hash": sched_hash(regions[cpu], queue, now), "notified": []})
+                sub["active"] = True
+                toast = f"Стежу за чергою {queue} 🐸"
+            edit(chat_id, mid, queue_keyboard(cpu, regions[cpu], sub))
+    elif data.startswith("d:"):
+        i = int(data[2:])
+        if 0 <= i < len(sub["items"]):
+            sub["items"].pop(i)
+            toast = "Прибрала 🐸"
+        edit(chat_id, mid, my_keyboard(sub, regions), my_text(sub, regions))
+    elif data == "done":
+        if sub["items"]:
+            edit(chat_id, mid, [], my_text(sub, regions, hint=False))
+            send_cards(chat_id, sub, regions, now, "✅ Ква! Ось твої графіки. Квакну перед кожним вимкненням 🐸")
+            send(chat_id, HELP)
+        else:
+            toast = "Спершу обери хоча б одну чергу 🐸"
+
+    params = {"callback_query_id": cq["id"]}
+    if toast:
+        params["text"] = toast
+    tg("answerCallbackQuery", **params)
 
 
 # ---------------------------------------------------------------- сповіщення
 
 def notify(state, regions, now):
-    for chat_id, sub in state.get("subs", {}).items():
-        if not sub.get("active") or sub["region"] not in regions:
+    for chat_id in list(state.get("subs", {})):
+        sub = get_sub(state["subs"], chat_id)
+        if not sub.get("active", True):
             continue
-        region, queue = regions[sub["region"]], sub["queue"]
-        try:
+        changed_pairs, appeared_pairs, warnings = [], [], []
+        for it in sub["items"]:
+            if it["region"] not in regions:
+                continue
+            region, queue = regions[it["region"]], it["queue"]
             # 1) графік змінився або з'явився графік на завтра
             h = sched_hash(region, queue, now)
-            old = sub.get("hash") if isinstance(sub.get("hash"), dict) else {}
-            changed = any(d in old and old[d] != v for d, v in h.items())
-            appeared = bool(old) and any(d not in old for d in h if d > now.date().isoformat())
-            title = "🔄 <b>Ква?! Обленерго переписало графік</b>" if changed else "📅 <b>Ква! З'явився графік на завтра</b>"
-            if changed or appeared:
-                r = send(chat_id, title + "\n\n" + full_text(region, queue, now))
-                if r.get("error_code") == 403:  # користувач заблокував бота
-                    sub["active"] = False
-                    continue
-            sub["hash"] = h
+            old = it.get("hash") if isinstance(it.get("hash"), dict) else {}
+            if any(d in old and old[d] != v for d, v in h.items()):
+                changed_pairs.append((region, queue))
+            elif old and any(d not in old for d in h if d > now.date().isoformat()):
+                appeared_pairs.append((region, queue))
+            it["hash"] = h
 
             # 2) попередження перед зміною стану
             cur, nxt = current_and_next(region, queue, now)
             if cur is None or nxt is None:
                 continue
             key = nxt.isoformat()
-            if timedelta(0) < nxt - now <= timedelta(minutes=LEAD_MIN + 5) and key not in sub["notified"]:
+            if timedelta(0) < nxt - now <= timedelta(minutes=LEAD_MIN + 5) and key not in it["notified"]:
                 if cur:
-                    text = f"💚 Ква-ква! Світло дадуть о {nxt:%H:%M} (через {fmt_delta(nxt - now)}) — скоро знову світитимусь!"
+                    warnings.append(f"💚 <b>{label(region, queue)}</b>\nСвітло дадуть о {nxt:%H:%M} "
+                                    f"(через {fmt_delta(nxt - now)}) — скоро знову світитимусь!")
                 else:
-                    text = f"⚡ Ква! Світло вимкнуть о {nxt:%H:%M} (через {fmt_delta(nxt - now)}). Заряджай усе, що квакає 🔋🐸"
-                r = send(chat_id, f"{text}\nЧерга {queue}")
-                if r.get("error_code") == 403:
-                    sub["active"] = False
-                    continue
-                sub["notified"] = (sub["notified"] + [key])[-20:]
+                    warnings.append(f"⚡ <b>{label(region, queue)}</b>\nСвітло вимкнуть о {nxt:%H:%M} "
+                                    f"(через {fmt_delta(nxt - now)}). Заряджай усе, що квакає 🔋")
+                it["notified"] = (it["notified"] + [key])[-20:]
+
+        try:
+            results = []
+            if warnings:
+                results.append(send(chat_id, "Ква! 🐸\n\n" + "\n\n".join(warnings)))
+            if changed_pairs:
+                results.append(send_photo(chat_id, card(changed_pairs[:PER_IMAGE], now),
+                                          "🔄 <b>Ква?! Обленерго переписало графік</b>"))
+            if appeared_pairs:
+                results.append(send_photo(chat_id, card(appeared_pairs[:PER_IMAGE], now),
+                                          "📅 <b>Ква! З'явився графік на завтра</b>"))
+            if any(r and r.get("error_code") == 403 for r in results):  # бота заблокували
+                sub["active"] = False
         except Exception as e:
             print(f"notify {chat_id} failed: {e!r}")
 
@@ -314,7 +418,7 @@ def main():
         state = {}
 
     now = datetime.now(TZ)
-    if len(sys.argv) > 1 and sys.argv[1] == "--now":  # для тестів: --now 2026-12-07T19:40
+    if len(sys.argv) > 2 and sys.argv[1] == "--now":  # для тестів: --now 2026-12-07T19:40
         now = datetime.fromisoformat(sys.argv[2]).replace(tzinfo=TZ)
 
     regions = load_data()
@@ -323,7 +427,8 @@ def main():
 
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=1)
-    active = sum(1 for s in state.get("subs", {}).values() if s.get("active"))
+    subs = state.get("subs", {}).values()
+    active = sum(1 for s in subs if s.get("active", True) and s.get("items"))
     print(f"ok: {active} active subscribers")
 
 
