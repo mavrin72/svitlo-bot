@@ -16,6 +16,7 @@ import hashlib
 from html import escape as html_escape
 import json
 import os
+import random
 import sys
 import time
 import urllib.error
@@ -303,6 +304,75 @@ def widget_data(region, queue, now, title=None):
     name = region["name_ua"].replace(" область", "")
     return json.dumps({"n": f"{title} · черга {queue}" if title else f"{name} · {queue}", "o": int(now.utcoffset().total_seconds() // 60),
                        "d": dates, "s": strs}, ensure_ascii=False, separators=(",", ":"))
+
+
+def day_str(region, queue, date):
+    """48 символів на добу: 1 — світла немає, 0 — є, - — невідомо; None, якщо графіка немає."""
+    day = slots(region, queue, date)
+    if not day:
+        return None
+    return "".join("-" if (v := day.get(f"{i // 2:02d}:{30 * (i % 2):02d}")) is None else ("1" if v == OFF else "0")
+                   for i in range(48))
+
+
+def off_spans(row):
+    out, s0 = [], None
+    for i, ch in enumerate(row + "0"):
+        if ch == "1" and s0 is None:
+            s0 = i
+        elif ch != "1" and s0 is not None:
+            out.append((s0 * 30, i * 30))
+            s0 = None
+    return out
+
+
+# ---------------------------------------------------------------- голос жаби
+
+CHANGED_HEAD = [
+    "Обленерго знову взяло олівець",
+    "Графік переписали. Жаба перевірила — правда",
+    "Обленерго передумало. Знову",
+    "Новий графік. Старий можна підкласти під ніжку столу",
+    "Ква-тривога: графік змінився",
+]
+TOMORROW_HEAD = [
+    "Є графік на завтра — можна планувати прання",
+    "Завтрашній графік приплив",
+    "Обленерго вже знає, що буде завтра. Тепер і ти",
+]
+NIGHT_HEAD = [
+    "Поки всі спали, обленерго не спало",
+    "Нічна зміна в обленерго попрацювала",
+]
+MORE_LIGHT = ["+{d} світла. Жаба танцює", "Світла більше на {d}. Неочікувано щедро",
+              "+{d} світла. Хтось там нагорі подобрішав"]
+LESS_LIGHT = ["Світла менше на {d}. Заряджай повербанки", "−{d} світла. Жаба сумно квакає",
+              "Мінус {d} світла. Холодильник уже нервує"]
+SAME_LIGHT = ["Стільки ж світла, просто в інший час", "Ті самі години, інше розташування. Як меблі переставили"]
+OFF_SOON = ["заряджай усе, що квакає", "став чайник, поки можна", "час зарядити повербанк",
+            "встигни довантажити серіал"]
+ON_SOON = ["і все", "тримайся", "вже майже"]
+
+
+def pick(xs, **kw):
+    return random.choice(xs).format(**kw)
+
+
+def change_text(it, region, queue, old_days, new_days, now):
+    """Що саме змінилось у графіку черги — людською мовою, з коментарем жаби."""
+    head = f"<b>{html_escape(disp(region, queue, it.get('title')))}</b>"
+    parts = []
+    for d in sorted(new_days):
+        old, new = old_days.get(d), new_days[d]
+        if not old or not new or old == new:
+            continue
+        when = "сьогодні" if d == now.date().isoformat() else "завтра"
+        fmt = lambda row: ", ".join(f"{hm(a)}–{hm(b)}" for a, b in off_spans(row)) or "без відключень"  # noqa: E731
+        diff = (old.count("1") - new.count("1")) * 30  # + більше світла
+        note = (pick(MORE_LIGHT, d=fmt_delta(timedelta(minutes=diff))) if diff > 0 else
+                pick(LESS_LIGHT, d=fmt_delta(timedelta(minutes=-diff))) if diff < 0 else pick(SAME_LIGHT))
+        parts.append(f"{when}: було {fmt(old)}\nстало {fmt(new)}\n<i>{note}.</i>")
+    return head + ("\n" + "\n".join(parts) if parts else "")
 
 
 def widget_caption(region, queue, now, title=None):
@@ -963,8 +1033,8 @@ def warn_text(it, region, queue, cur, nxt, now, lead):
         return head + (f"{nxt:%H:%M} — за графіком дають світло. Перевір, чи вже є." if cur
                        else f"{nxt:%H:%M} — за графіком світло вимикають. Тримайся.")
     if cur:
-        return head + f"О {nxt:%H:%M} дадуть світло. Ще {fmt_delta(nxt - now)} — і все."
-    return head + f"О {nxt:%H:%M} світло вимкнуть. Лишилось {fmt_delta(nxt - now)} — заряджай усе, що квакає."
+        return head + f"О {nxt:%H:%M} дадуть світло. Ще {fmt_delta(nxt - now)} — {pick(ON_SOON)}."
+    return head + f"О {nxt:%H:%M} світло вимкнуть. Лишилось {fmt_delta(nxt - now)} — {pick(OFF_SOON)}."
 
 
 def notify(state, regions, now):
@@ -977,7 +1047,7 @@ def notify(state, regions, now):
         c = cfg(sub)
         night = is_night(c, now)
         muted = night and c["nmode"] == "mute"
-        changed_pairs, appeared_pairs, warnings = [], [], []
+        changed_pairs, appeared_pairs, warnings, diffs = [], [], [], []
         for it in sub["items"]:
             if it["region"] not in regions:
                 continue
@@ -985,9 +1055,13 @@ def notify(state, regions, now):
             # 1) графік змінився або з'явився графік на завтра (хеш оновлюємо завжди)
             h = sched_hash(region, queue, now)
             old = it.get("hash") if isinstance(it.get("hash"), dict) else {}
+            old_days = it.get("days") or {}
+            new_days = {d: day_str(region, queue, d) for d in h}
+            it["days"] = new_days
             if any(d in old and old[d] != v for d, v in h.items()):
                 if c["chg"]:
                     changed_pairs.append((region, queue))
+                    diffs.append(change_text(it, region, queue, old_days, new_days, now))
             elif old and any(d not in old for d in h if d > today):
                 if c["tmr"]:
                     appeared_pairs.append((region, queue))
@@ -1025,15 +1099,15 @@ def notify(state, regions, now):
             SILENT = night and c["nmode"] == "silent"
             results = []
             if night_news:
-                results.append(send_grid_cards(chat_id, night_news, now, "<b>За ніч графік змінився</b>", sub))
+                results.append(send_grid_cards(chat_id, night_news, now, f"<b>{pick(NIGHT_HEAD)}</b>", sub))
             if warnings:
                 results.append(send(chat_id, "\n\n".join(warnings)))
             if changed_pairs:
                 results.append(send_grid_cards(chat_id, changed_pairs, now,
-                                               "<b>Обленерго переписало графік</b>", sub))
+                                               f"<b>{pick(CHANGED_HEAD)}</b>\n\n" + "\n\n".join(diffs), sub))
             if appeared_pairs:
                 results.append(send_grid_cards(chat_id, appeared_pairs, now,
-                                               "<b>Є графік на завтра</b>", sub))
+                                               f"<b>{pick(TOMORROW_HEAD)}</b>", sub))
             if morning:
                 sub["morning_sent"] = today
                 results.append(send_cards(chat_id, sub, regions, now, "Ква, ранок. Ось що сьогодні зі світлом."))
