@@ -171,8 +171,23 @@ def render_card(name, now, today, tomorrow):
     nm = now.hour * 60 + now.minute
     c = Canvas(900)
     y = 18
-    c.text(PAD, y, name, 13, 500, HINT)
-    c.text(W - PAD, y, f"{now.day} {MONTHS[now.month - 1]}, {now:%H:%M}", 13, 500, HINT, anchor="ra")
+    # власна назва — темним і жирніше, черга поруч сірим; дата праворуч скорочується, якщо тісно
+    if " · черга " in name:
+        title, q = name.rsplit(" · черга ", 1)
+        parts = [[title, 13, 600, TX], [f" · черга {q}", 13, 500, HINT]]
+    else:
+        parts = [[name, 13, 500, HINT]]
+    room = W - 2 * PAD - 14
+    when = f"{now.day} {MONTHS[now.month - 1]}, {now:%H:%M}"
+    tw = lambda: sum(c.width(p[0], p[1], p[2]) for p in parts)  # noqa: E731
+    if tw() + c.width(when, 13, 500) > room:
+        when = f"{now:%H:%M}"
+    while tw() + c.width(when, 13, 500) > room and len(parts[0][0]) > 4:
+        parts[0][0] = parts[0][0].rstrip("…")[:-1].rstrip() + "…"
+    x = PAD
+    for s_, sz, wt, col in parts:
+        x += c.text(x, y, s_, sz, wt, col)
+    c.text(W - PAD, y, when, 13, 500, HINT, anchor="ra")
 
     # герой
     i0 = nm // 30

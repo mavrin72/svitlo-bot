@@ -35,6 +35,7 @@ STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 LEAD_MIN = int(os.environ.get("LEAD_MINUTES", "30"))  # за скільки хвилин попереджати
 DEFAULT_REGION = os.environ.get("DEFAULT_REGION", "khmelnytska-oblast")
 MAX_ITEMS = 12        # максимум черг на одного користувача
+MAX_TITLE = 24        # довжина власної назви черги
 PER_IMAGE = 4         # скільки черг малювати на одній картинці
 TZ = ZoneInfo("Europe/Kyiv")
 
@@ -121,6 +122,11 @@ def short_name(region):
 
 def label(region, queue):
     return f"{short_name(region)}, черга {queue}"
+
+
+def disp(region, queue, title=None):
+    """Назва для людей: власна («Дім · черга 1.1») або область з чергою. Без HTML-екранування."""
+    return f"{title} · черга {queue}" if title else label(region, queue)
 
 
 def timeline(region, queue, now):
@@ -267,7 +273,7 @@ def widget_html():
     return WIDGET_HTML
 
 
-def widget_data(region, queue, now):
+def widget_data(region, queue, now, title=None):
     """Стан віджета (chat_data, до 1 КБ): назва, зсув часового поясу, дати й по 48 символів на день:
     1 — світла немає, 0 — є, - — невідомо."""
     dates, strs = [], []
@@ -285,14 +291,14 @@ def widget_data(region, queue, now):
         dates.append(d.isoformat())
         strs.append(row)
     name = region["name_ua"].replace(" область", "")
-    return json.dumps({"n": f"{name} · {queue}", "o": int(now.utcoffset().total_seconds() // 60),
+    return json.dumps({"n": f"{title} · черга {queue}" if title else f"{name} · {queue}", "o": int(now.utcoffset().total_seconds() // 60),
                        "d": dates, "s": strs}, ensure_ascii=False, separators=(",", ":"))
 
 
-def widget_caption(region, queue, now):
+def widget_caption(region, queue, now, title=None):
     """Текстовий підпис: його видно в списку чатів, у сповіщенні й там, де віджетів ще немає."""
     cur, nxt = current_and_next(region, queue, now)
-    head = f"<b>{short_name(region)}, черга {queue}</b>"
+    head = f"<b>{html_escape(disp(region, queue, title))}</b>"
     if cur is None:
         return head + "\nГрафіка поки немає"
     st = "Світла немає" if cur else "Світло є"
@@ -304,39 +310,40 @@ def widget_caption(region, queue, now):
     return f"{head}\n{st}{tail}"
 
 
-def send_widget(chat_id, region, queue, now):
-    return tg("sendWidget", chat_id=chat_id, html=widget_html(), chat_data=widget_data(region, queue, now),
-              caption=widget_caption(region, queue, now), parse_mode="HTML")
+def send_widget(chat_id, region, queue, now, title=None):
+    return tg("sendWidget", chat_id=chat_id, html=widget_html(), chat_data=widget_data(region, queue, now, title),
+              caption=widget_caption(region, queue, now, title), parse_mode="HTML")
 
 
 WIDGET_OFF = False
 
 
-def send_image_card(chat_id, region, queue, now):
+def send_image_card(chat_id, region, queue, now, title=None):
     """Віджет-картинкою: те саме, що й widget.html, але PNG (віджети Telegram поки закриті для ботів)."""
     try:
         from render import render_card
-        d = json.loads(widget_data(region, queue, now))
+        d = json.loads(widget_data(region, queue, now, title))
         png = render_card(d["n"], now, d["s"][0], d["s"][1])
     except Exception as e:
         print(f"render failed: {e!r}")
         return {"ok": False, "description": f"render: {e!r}"}
-    return send_photo(chat_id, png, widget_caption(region, queue, now))
+    return send_photo(chat_id, png, widget_caption(region, queue, now, title))
 
 
-def send_grid_cards(chat_id, pairs, now, caption=""):
+def send_grid_cards(chat_id, pairs, now, caption="", sub=None):
     r = None
     if caption:
         r = send(chat_id, caption)
     global WIDGET_OFF
     for region, queue in pairs:
-        r = {"ok": False} if WIDGET_OFF else send_widget(chat_id, region, queue, now)
+        title = item_title(sub, region, queue)
+        r = {"ok": False} if WIDGET_OFF else send_widget(chat_id, region, queue, now, title)
         if "WIDGET_NOT_ALLOWED" in str(r.get("description")):
             WIDGET_OFF = True  # Telegram закрив віджети для ботів — більше не пробуємо до перезапуску
         if not r.get("ok") and r.get("error_code") != 403:  # клієнт/сервер без віджетів — кнопкова сітка
             if r.get("description"):
                 print(f"sendWidget failed: {r.get('error_code')} {r.get('description')}")
-            r = send_image_card(chat_id, region, queue, now)
+            r = send_image_card(chat_id, region, queue, now, title)
             if not r.get("ok"):
                 text, kb = grid_card(region, queue, now)
                 r = send(chat_id, text, kb)
@@ -363,6 +370,13 @@ def find_item(sub, cpu, queue):
         if it["region"] == cpu and it["queue"] == queue:
             return i
     return None
+
+
+def item_title(sub, region, queue):
+    if not sub:
+        return None
+    i = find_item(sub, region.get("cpu"), queue)
+    return sub["items"][i].get("title") if i is not None else None
 
 
 def valid_pairs(sub, regions):
@@ -443,7 +457,7 @@ def send_cards(chat_id, sub, regions, now, caption=""):
     pairs = valid_pairs(sub, regions)
     if not pairs:
         return send(chat_id, "Спершу обери чергу — /start")
-    return send_grid_cards(chat_id, pairs, now, caption)
+    return send_grid_cards(chat_id, pairs, now, caption, sub)
 
 
 # ---------------------------------------------------------------- клавіатури й тексти
@@ -468,20 +482,23 @@ def queue_keyboard(cpu, region, sub):
 
 
 def item_name(it, regions):
-    return label(regions[it["region"]], it["queue"]) if it["region"] in regions else f"{it['region']}, {it['queue']}"
+    if it["region"] not in regions:
+        return f"{it.get('title') or it['region']}, {it['queue']}"
+    return disp(regions[it["region"]], it["queue"], it.get("title"))
 
 
 def my_text(sub, regions, hint=True):
     if not sub["items"]:
         return "Поки ти ні за чим не стежиш.\nДодай чергу — і я квакну перед кожним вимкненням."
-    lines = "\n".join(item_name(it, regions) for it in sub["items"])
+    lines = "\n".join(html_escape(item_name(it, regions)) for it in sub["items"])
     muted = "" if sub.get("active", True) else "\n\nЗараз мовчу. /start — і знову квакатиму."
-    tail = "\n\nТисни на чергу, щоб прибрати." if hint else ""
+    tail = "\n\nТисни на чергу, щоб дати їй назву — «Дім», «Бабуся». ✕ — прибрати." if hint else ""
     return "<b>Твої черги</b>\n" + lines + muted + tail
 
 
 def my_keyboard(sub, regions):
-    rows = [[{"text": f"✕  {item_name(it, regions)}", "callback_data": f"d:{i}"}]
+    rows = [[{"text": item_name(it, regions), "callback_data": f"n:{i}"},
+             {"text": "✕", "callback_data": f"d:{i}"}]
             for i, it in enumerate(sub["items"])]
     rows.append([{"text": "+ Додати чергу", "callback_data": "regions"}])
     if sub["items"]:
@@ -491,7 +508,7 @@ def my_keyboard(sub, regions):
 
 HELP = (
     "/now — графік\n"
-    "/my — мої черги\n"
+    "/my — мої черги й назви для них\n"
     "/stop — помовчати\n\n"
     f"Квакну за {LEAD_MIN} хв до того, як світло зникне чи повернеться. "
     "І коли обленерго перепише графік."
@@ -555,6 +572,21 @@ def handle_message(msg, subs, regions, now):
     chat_id = str(msg["chat"]["id"])
     text = (msg.get("text") or "").strip().split("@")[0].lower()
     sub = get_sub(subs, chat_id)
+
+    raw = (msg.get("text") or "").strip()
+    rn = sub.pop("rename", None)
+    ri = find_item(sub, *rn) if rn else None
+    if ri is not None and raw and not raw.startswith("/"):
+        it = sub["items"][ri]
+        name = " ".join(raw.split())[:MAX_TITLE]
+        if name in ("-", "—"):
+            it.pop("title", None)
+            send(chat_id, "Прибрала назву.\n\n" + my_text(sub, regions), my_keyboard(sub, regions))
+        else:
+            it["title"] = name
+            send(chat_id, f"Тепер це <b>{html_escape(disp(regions.get(it['region'], {}), it['queue'], name))}</b>"
+                          "\n\n" + my_text(sub, regions), my_keyboard(sub, regions))
+        return
 
     if text == "/start":
         sub["active"] = True
@@ -625,6 +657,16 @@ def handle_callback(cq, subs, regions, now):
                 sub["active"] = True
                 toast = f"Стежу за {queue}"
             edit(chat_id, mid, queue_keyboard(cpu, regions[cpu], sub))
+    elif data.startswith("n:"):
+        i = int(data[2:])
+        if 0 <= i < len(sub["items"]):
+            it = sub["items"][i]
+            sub["rename"] = [it["region"], it["queue"]]
+            where = short_name(regions[it["region"]]) if it["region"] in regions else it["region"]
+            cur = f"Зараз: «{html_escape(it['title'])}». " if it.get("title") else ""
+            send(chat_id, f"Як назвати чергу <b>{it['queue']}</b> ({where})?\n"
+                          f"{cur}Напиши назву, наприклад «Дім». Номер черги я лишу поруч.\n"
+                          "«-» — прибрати назву.")
     elif data.startswith("d:"):
         i = int(data[2:])
         if 0 <= i < len(sub["items"]):
@@ -673,10 +715,10 @@ def notify(state, regions, now):
             key = nxt.isoformat()
             if timedelta(0) < nxt - now <= timedelta(minutes=LEAD_MIN + 5) and key not in it["notified"]:
                 if cur:
-                    warnings.append(f"<b>{label(region, queue)}</b>\nО {nxt:%H:%M} дадуть світло. "
+                    warnings.append(f"<b>{html_escape(disp(region, queue, it.get('title')))}</b>\nО {nxt:%H:%M} дадуть світло. "
                                     f"Ще {fmt_delta(nxt - now)} — і все.")
                 else:
-                    warnings.append(f"<b>{label(region, queue)}</b>\nО {nxt:%H:%M} світло вимкнуть. "
+                    warnings.append(f"<b>{html_escape(disp(region, queue, it.get('title')))}</b>\nО {nxt:%H:%M} світло вимкнуть. "
                                     f"Лишилось {fmt_delta(nxt - now)} — заряджай усе, що квакає.")
                 it["notified"] = (it["notified"] + [key])[-20:]
 
@@ -686,10 +728,10 @@ def notify(state, regions, now):
                 results.append(send(chat_id, "\n\n".join(warnings)))
             if changed_pairs:
                 results.append(send_grid_cards(chat_id, changed_pairs, now,
-                                               "<b>Обленерго переписало графік</b>"))
+                                               "<b>Обленерго переписало графік</b>", sub))
             if appeared_pairs:
                 results.append(send_grid_cards(chat_id, appeared_pairs, now,
-                                               "<b>Є графік на завтра</b>"))
+                                               "<b>Є графік на завтра</b>", sub))
             if any(r and r.get("error_code") == 403 for r in results):  # бота заблокували
                 sub["active"] = False
         except Exception as e:
