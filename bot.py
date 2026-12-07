@@ -24,7 +24,6 @@ import uuid
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-import render
 
 DATA_URL = os.environ.get(
     "DATA_URL",
@@ -151,6 +150,8 @@ def current_and_next(region, queue, now):
 def fmt_delta(delta):
     mins = max(0, int(delta.total_seconds() // 60))
     h, m = divmod(mins, 60)
+    if h and not m:
+        return f"{h} год"
     return f"{h} год {m:02d} хв" if h else f"{m} хв"
 
 
@@ -165,8 +166,96 @@ def sched_hash(region, queue, now):
     return res
 
 
-def card(pairs, now):
-    return render.render(pairs, now, current_and_next, slots)
+def day_intervals(region, queue, date):
+    """Список (початок, кінець, світла_нема) по даті або None, якщо графіка немає."""
+    day = slots(region, queue, date.isoformat())
+    if not day:
+        return None
+    res = []
+    for t in sorted(day):
+        h, m = map(int, t.split(":"))
+        start = h * 60 + m
+        off = day[t] == OFF
+        if res and res[-1][2] == off and res[-1][1] == start:
+            res[-1][1] = start + 30
+        else:
+            res.append([start, start + 30, off])
+    return res
+
+
+def hm(minutes):
+    minutes %= 1440
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def bar(intervals, now_min=None):
+    """Дві стрічки по 12 год (символ = 30 хв): █ світла нема, ░ світло є, ▼ — зараз."""
+    cells = ["░"] * 48
+    for a, b, off in intervals:
+        if off:
+            for i in range(a // 30, min(48, b // 30)):
+                cells[i] = "█"
+    rows = []
+    for half in (0, 1):
+        row = "".join(cells[half * 24:(half + 1) * 24])
+        mark = ""
+        if now_min is not None and half * 720 <= now_min < (half + 1) * 720:
+            mark = "\n" + " " * ((now_min - half * 720) // 30) + "▲"
+        rows.append(f"{half * 12:02d}{' ' * 9}{half * 12 + 6:02d}{' ' * 9}{half * 12 + 12:02d}\n{row}{mark}")
+    return "\n".join(rows)
+
+
+def text_card(region, queue, now):
+    cur, nxt = current_and_next(region, queue, now)
+    head = f"🔌 <b>{label(region, queue)}</b>"
+    if cur is None:
+        status = "❔ Графіка поки немає"
+    elif nxt is None:
+        status = "🔴 Світла немає" if cur else "🟢 Світло є"
+    elif cur:
+        status = f"🔴 <b>Світла немає</b> — дадуть о <b>{nxt:%H:%M}</b> (через {fmt_delta(nxt - now)})"
+    else:
+        status = f"🟢 <b>Світло є</b> — вимкнуть о <b>{nxt:%H:%M}</b> (через {fmt_delta(nxt - now)})"
+    parts = [head, status]
+    for offset, name in ((0, "Сьогодні"), (1, "Завтра")):
+        d = (now + timedelta(days=offset)).date()
+        iv = day_intervals(region, queue, d)
+        if iv is None:
+            if offset == 0:
+                continue
+            parts.append(f"\n<b>{name}</b> — графіка ще немає")
+            continue
+        offs = [x for x in iv if x[2]]
+        total = sum(b - a for a, b, _ in offs)
+        if offs:
+            lines = "\n".join(f"🔴 {hm(a)}–{hm(b)}  ({fmt_delta(timedelta(minutes=b - a))})" for a, b, _ in offs)
+            summary = f"без світла {fmt_delta(timedelta(minutes=total))}"
+        else:
+            lines, summary = "🟢 Відключень немає", "світло цілий день"
+        chart = f"<pre>{bar(iv, now.hour * 60 + now.minute if offset == 0 else None)}</pre>"
+        block = f"\n<b>{name}</b> · {summary}\n{lines}\n{chart}"
+        parts.append(f"<blockquote expandable>{block.strip()}</blockquote>" if offset else block)
+    return "\n".join(parts)
+
+
+def text_cards(pairs, now):
+    return "\n\n".join(text_card(r, q, now) for r, q in pairs)
+
+
+def send_text_cards(chat_id, pairs, now, caption=""):
+    """Шлемо красиві текстові картки; ділимо на повідомлення до ліміту Telegram (4096)."""
+    chunks, cur = [], caption + "\n\n" if caption else ""
+    for r, q in pairs:
+        t = text_card(r, q, now) + "\n\n"
+        if len(cur) + len(t) > 3800 and cur.strip():
+            chunks.append(cur.strip())
+            cur = ""
+        cur += t
+    chunks.append(cur.strip())
+    r = None
+    for c in chunks:
+        r = send(chat_id, c)
+    return r
 
 
 # ---------------------------------------------------------------- підписки
@@ -199,10 +288,7 @@ def send_cards(chat_id, sub, regions, now, caption=""):
     pairs = valid_pairs(sub, regions)
     if not pairs:
         return send(chat_id, "Ква? Ти ще не обрав жодної черги — тисни /start")
-    r = None
-    for i in range(0, len(pairs), PER_IMAGE):
-        r = send_photo(chat_id, card(pairs[i:i + PER_IMAGE], now), caption if i == 0 else "")
-    return r
+    return send_text_cards(chat_id, pairs, now, caption)
 
 
 # ---------------------------------------------------------------- клавіатури й тексти
@@ -400,11 +486,11 @@ def notify(state, regions, now):
             if warnings:
                 results.append(send(chat_id, "Ква! 🐸\n\n" + "\n\n".join(warnings)))
             if changed_pairs:
-                results.append(send_photo(chat_id, card(changed_pairs[:PER_IMAGE], now),
-                                          "🔄 <b>Ква?! Обленерго переписало графік</b>"))
+                results.append(send_text_cards(chat_id, changed_pairs, now,
+                                               "🔄 <b>Ква?! Обленерго переписало графік</b>"))
             if appeared_pairs:
-                results.append(send_photo(chat_id, card(appeared_pairs[:PER_IMAGE], now),
-                                          "📅 <b>Ква! З'явився графік на завтра</b>"))
+                results.append(send_text_cards(chat_id, appeared_pairs, now,
+                                               "📅 <b>Ква! З'явився графік на завтра</b>"))
             if any(r and r.get("error_code") == 403 for r in results):  # бота заблокували
                 sub["active"] = False
         except Exception as e:
