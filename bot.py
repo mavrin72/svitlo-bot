@@ -32,6 +32,7 @@ DATA_URL = os.environ.get(
     "https://raw.githubusercontent.com/chaichuk/UA-power-outages-monitor/main/artifacts/last-message.json",
 )
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
+ADMIN_CHAT = os.environ.get("ADMIN_CHAT_ID", "").strip()  # твій chat_id: /stats працює тільки там
 ADMIN_KEY = os.environ.get("ADMIN_KEY", "")  # секрет репозиторію: «/admin <ключ>» робить чат адмінським
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 LEAD_MIN = int(os.environ.get("LEAD_MINUTES", "30"))  # за скільки хвилин попереджати
@@ -701,8 +702,10 @@ def admin_menu(chat_id):
 def setup_bot(state=None):
     """Меню команд і опис бота — дешево, тож просто ставимо на кожному запуску."""
     tg("setMyCommands", commands=COMMANDS)
+    if ADMIN_CHAT:
+        admin_menu(ADMIN_CHAT)
     for cid, sub in (state or {}).get("subs", {}).items():
-        if sub.get("admin"):
+        if sub.get("admin") and cid != ADMIN_CHAT:
             admin_menu(cid)
     tg("setMyShortDescription", short_description="Квакну, коли зникне й повернеться світло.")
     tg("setMyDescription", description="Електрожаба сидить на стовпі й знає графіки відключень. "
@@ -818,7 +821,10 @@ def handle_message(msg, subs, regions, now):
         else:
             send(chat_id, help_text(sub))
         return
-    if text == "/stats" and sub.get("admin"):
+    if text == "/id":  # не в меню; кожен бачить лише свій номер
+        send(chat_id, f"Твій chat_id: <code>{chat_id}</code>")
+        return
+    if text == "/stats" and (sub.get("admin") or chat_id == ADMIN_CHAT):
         send(chat_id, stats_text(subs, regions, now))
         return
     rn = sub.pop("rename", None)
