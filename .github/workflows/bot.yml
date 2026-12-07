@@ -4,6 +4,9 @@ on:
   schedule:
     - cron: "*/10 * * * *"   # кожні 10 хв (GitHub може запускати із запізненням)
   workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths: ["bot.py", "render.py", "requirements.txt", ".github/workflows/bot.yml"]
 
 concurrency:
   group: svitlo-bot
