@@ -13,7 +13,6 @@
 """
 
 import hashlib
-import hmac
 from html import escape as html_escape
 import json
 import os
@@ -32,8 +31,7 @@ DATA_URL = os.environ.get(
     "https://raw.githubusercontent.com/chaichuk/UA-power-outages-monitor/main/artifacts/last-message.json",
 )
 TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
-ADMIN_CHAT = os.environ.get("ADMIN_CHAT_ID", "").strip()  # твій chat_id: /stats працює тільки там
-ADMIN_KEY = os.environ.get("ADMIN_KEY", "")  # секрет репозиторію: «/admin <ключ>» робить чат адмінським
+ADMIN_CHAT = os.environ.get("ADMIN_CHAT_ID", "").strip()  # секрет: твій chat_id — /stats працює тільки там
 STATE_FILE = os.environ.get("STATE_FILE", "state.json")
 LEAD_MIN = int(os.environ.get("LEAD_MINUTES", "30"))  # за скільки хвилин попереджати
 DEFAULT_REGION = os.environ.get("DEFAULT_REGION", "khmelnytska-oblast")
@@ -704,9 +702,6 @@ def setup_bot(state=None):
     tg("setMyCommands", commands=COMMANDS)
     if ADMIN_CHAT:
         admin_menu(ADMIN_CHAT)
-    for cid, sub in (state or {}).get("subs", {}).items():
-        if sub.get("admin") and cid != ADMIN_CHAT:
-            admin_menu(cid)
     tg("setMyShortDescription", short_description="Квакну, коли зникне й повернеться світло.")
     tg("setMyDescription", description="Електрожаба сидить на стовпі й знає графіки відключень. "
                                        "Обери чергу — і я попереджу перед кожною зміною.")
@@ -808,23 +803,10 @@ def handle_message(msg, subs, regions, now):
     remember(sub, msg.get("from"), now)
 
     raw = (msg.get("text") or "").strip()
-    # прихована адмінка: без правильного ключа бот відповідає, як на будь-який незнайомий текст
-    if raw.lower().startswith("/admin"):
-        key = raw[6:].strip()
-        if ADMIN_KEY and key and hmac.compare_digest(key, ADMIN_KEY):
-            tg("deleteMessage", chat_id=chat_id, message_id=msg["message_id"])  # ключ не лишаємо в чаті
-            for s in subs.values():
-                s.pop("admin", None)
-            sub["admin"] = True
-            admin_menu(chat_id)
-            send(chat_id, "Ква. Тепер /stats — твоя. Іншим її не видно.")
-        else:
-            send(chat_id, help_text(sub))
-        return
     if text == "/id":  # не в меню; кожен бачить лише свій номер
         send(chat_id, f"Твій chat_id: <code>{chat_id}</code>")
         return
-    if text == "/stats" and (sub.get("admin") or chat_id == ADMIN_CHAT):
+    if text == "/stats" and ADMIN_CHAT and chat_id == ADMIN_CHAT:
         send(chat_id, stats_text(subs, regions, now))
         return
     rn = sub.pop("rename", None)
@@ -1055,26 +1037,55 @@ def notify(state, regions, now):
             if any(r and r.get("error_code") == 403 for r in results):  # бота заблокували
                 sub["active"] = False
         except Exception as e:
-            print(f"notify {chat_id} failed: {e!r}")
+            print(f"notify failed: {e!r}")  # без chat_id: логи публічні
         finally:
             SILENT = False
 
 
 # ---------------------------------------------------------------- main
 
+def _fernet():
+    """Стан (хто підписаний, імена) шифруємо ключем із токена бота: кеш Actions публічного
+    репозиторію не має бути читабельним навіть для чужого workflow."""
+    if not TOKEN:
+        return None
+    import base64
+    from cryptography.fernet import Fernet
+    return Fernet(base64.urlsafe_b64encode(hashlib.sha256(b"svitlo-state:" + TOKEN.encode()).digest()))
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return {}
+    f = _fernet()
+    if f and not raw.lstrip().startswith(b"{"):
+        try:
+            raw = f.decrypt(raw)
+        except Exception as e:
+            print(f"state decrypt failed: {e!r}")
+            return {}
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+
+
 def save_state(state):
+    data = json.dumps(state, ensure_ascii=False, indent=1).encode()
+    f = _fernet()
+    if f:
+        data = f.encrypt(data)
     tmp = STATE_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=1)
+    with open(tmp, "wb") as fh:
+        fh.write(data)
     os.replace(tmp, STATE_FILE)
 
 
 def main():
-    try:
-        with open(STATE_FILE, encoding="utf-8") as f:
-            state = json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        state = {}
+    state = load_state()
 
     fixed_now = None
     if len(sys.argv) > 2 and sys.argv[1] == "--now":  # для тестів: --now 2026-12-07T19:40

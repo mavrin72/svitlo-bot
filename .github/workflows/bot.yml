@@ -45,8 +45,7 @@ jobs:
           DEFAULT_REGION: khmelnytska-oblast
           LOOP_MINUTES: "50"   # слухаємо Telegram 50 хв, далі cron підхоплює наступним запуском
           GITHUB_TOKEN: ${{ github.token }}   # щоб помітити новий коміт у main і перезапуститись
-          ADMIN_CHAT_ID: ${{ vars.ADMIN_CHAT_ID }}   # твій chat_id (/id у боті): лише там працює /stats
-          ADMIN_KEY: ${{ secrets.ADMIN_KEY }}   # запасний шлях: «/admin <ключ>»
+          ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}   # твій chat_id (/id у боті): лише там працює /stats
         run: python bot.py
 
       - name: Save state
