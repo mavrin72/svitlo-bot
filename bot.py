@@ -1,4 +1,4 @@
-"""Telegram-бот графіків відключень світла.
+"""Електрожаба 🐸⚡ — Telegram-бот графіків відключень світла.
 
 Запускається з GitHub Actions кожні ~10 хвилин (одноразово, без постійного процесу):
   1. забирає нові повідомлення/кнопки з Telegram (getUpdates) і відповідає на них;
@@ -98,10 +98,10 @@ def fmt_h(h):
 def day_text(region, queue, date, title):
     day = slots(region, queue, date)
     if not day:
-        return f"<b>{title}</b>: графіка ще немає"
+        return f"<b>{title}</b>: графіка ще немає, ква 🤷"
     iv = intervals(day)
     if not iv:
-        return f"<b>{title}</b>: відключень немає 🎉"
+        return f"<b>{title}</b>: відключень немає, квакаю від щастя 🎉"
     lines = "\n".join(f"  🔴 {a}–{b}" for a, b in iv)
     return f"<b>{title}</b> (без світла {fmt_h(hours_off(day))} год):\n{lines}"
 
@@ -141,8 +141,8 @@ def fmt_delta(delta):
 def status_text(region, queue, now):
     cur, nxt = current_and_next(region, queue, now)
     if cur is None:
-        return "Немає даних на зараз."
-    icon = "🔴 Світла зараз немає" if cur else "🟢 Світло зараз є"
+        return "Ква… немає даних на зараз 🐸"
+    icon = "🌑 Світла зараз немає — я тьмяна й сумна" if cur else "💚 Світло зараз є — я світюся!"
     if nxt:
         what = "увімкнуть" if cur else "вимкнуть"
         when = nxt.strftime("%H:%M") + ("" if nxt.date() == now.date() else " (завтра)")
@@ -153,9 +153,9 @@ def status_text(region, queue, now):
 def full_text(region, queue, now):
     today = now.date()
     tomorrow = today + timedelta(days=1)
-    emergency = "\n⚠️ <b>Діють аварійні відключення — графік може не виконуватись</b>" if region.get("emergency") else ""
+    emergency = "\n🚨 <b>Ква-тривога! Діють аварійні відключення — графік може не виконуватись</b>" if region.get("emergency") else ""
     return (
-        f"⚡ <b>{region['name_ua']}, черга {queue}</b>{emergency}\n\n"
+        f"🐸⚡ <b>{region['name_ua']}, черга {queue}</b>{emergency}\n\n"
         f"{status_text(region, queue, now)}\n\n"
         f"{day_text(region, queue, today.isoformat(), 'Сьогодні ' + today.strftime('%d.%m'))}\n\n"
         f"{day_text(region, queue, tomorrow.isoformat(), 'Завтра ' + tomorrow.strftime('%d.%m'))}"
@@ -184,18 +184,18 @@ def queue_keyboard(region_cpu, region):
     qs = sorted(region.get("schedule", {}).keys(), key=lambda q: [int(x) for x in q.split(".")])
     btns = [{"text": q, "callback_data": f"q:{region_cpu}:{q}"} for q in qs]
     rows = [btns[i:i + 4] for i in range(0, len(btns), 4)]
-    rows.append([{"text": "↩️ Інша область", "callback_data": "regions"}])
+    rows.append([{"text": "↩️ Інше болото (область)", "callback_data": "regions"}])
     return rows
 
 
 MAIN_HELP = (
-    "Команди:\n"
+    "Що я вмію, ква:\n"
     "/now — графік на сьогодні й завтра\n"
     "/queue — змінити область чи чергу\n"
-    "/stop — вимкнути сповіщення\n\n"
-    f"Я попереджаю за ~{LEAD_MIN} хв до вимкнення й увімкнення світла "
-    "і пишу, якщо графік змінився.\n"
-    "<i>Відповідаю із затримкою до 10–15 хв — я прокидаюсь за розкладом.</i>"
+    "/stop — я замовкну 🤐\n\n"
+    f"Квакну тобі за ~{LEAD_MIN} хв до вимкнення й увімкнення світла "
+    "і скажу, якщо обленерго перепише графік.\n"
+    "<i>Я жаба, сиджу на стовпі й прокидаюсь раз на 10–15 хв — тож відповідаю не миттєво 🐸💤</i>"
 )
 
 
@@ -227,19 +227,19 @@ def handle_message(msg, subs, regions, now):
 
     if text in ("/start", "/queue"):
         if DEFAULT_REGION in regions and text == "/start":
-            send(chat_id, f"Привіт! Обери свою чергу ({regions[DEFAULT_REGION]['name_ua']}):",
+            send(chat_id, f"Ква! Я Електрожаба 🐸⚡\nСиджу на стовпі й знаю всі графіки. Обери свою чергу ({regions[DEFAULT_REGION]['name_ua']}):",
                  queue_keyboard(DEFAULT_REGION, regions[DEFAULT_REGION]))
         else:
-            send(chat_id, "Обери область:", region_keyboard(regions))
+            send(chat_id, "З якого ти болота? Обери область 🐸", region_keyboard(regions))
     elif text == "/stop":
         if sub:
             sub["active"] = False
-        send(chat_id, "Сповіщення вимкнено. Щоб увімкнути знову — /start")
+        send(chat_id, "Ква. Замовкаю 🤐 Скучатиму. Щоб я знову квакала — /start")
     elif text in ("/now", "/графік", "/today"):
         if sub and sub["region"] in regions:
             send(chat_id, full_text(regions[sub["region"]], sub["queue"], now))
         else:
-            send(chat_id, "Спершу обери чергу — /start")
+            send(chat_id, "Ква? Я ще не знаю твою чергу — тисни /start")
     else:
         send(chat_id, MAIN_HELP)
 
@@ -249,11 +249,11 @@ def handle_callback(cq, subs, regions, now):
     data = cq.get("data", "")
     tg("answerCallbackQuery", callback_query_id=cq["id"])
     if data == "regions":
-        send(chat_id, "Обери область:", region_keyboard(regions))
+        send(chat_id, "З якого ти болота? Обери область 🐸", region_keyboard(regions))
     elif data.startswith("r:"):
         cpu = data[2:]
         if cpu in regions:
-            send(chat_id, f"{regions[cpu]['name_ua']} — обери чергу:", queue_keyboard(cpu, regions[cpu]))
+            send(chat_id, f"{regions[cpu]['name_ua']} — яка твоя черга?", queue_keyboard(cpu, regions[cpu]))
     elif data.startswith("q:"):
         _, cpu, queue = data.split(":", 2)
         if cpu not in regions:
@@ -261,7 +261,7 @@ def handle_callback(cq, subs, regions, now):
         region = regions[cpu]
         subs[chat_id] = {"region": cpu, "queue": queue, "active": True,
                          "hash": sched_hash(region, queue, now), "notified": []}
-        send(chat_id, "✅ Підписав!\n\n" + full_text(region, queue, now) + "\n\n" + MAIN_HELP)
+        send(chat_id, "✅ Ква! Тепер я стежу за твоєю чергою 🐸\n\n" + full_text(region, queue, now) + "\n\n" + MAIN_HELP)
 
 
 # ---------------------------------------------------------------- сповіщення
@@ -277,7 +277,7 @@ def notify(state, regions, now):
             old = sub.get("hash") if isinstance(sub.get("hash"), dict) else {}
             changed = any(d in old and old[d] != v for d, v in h.items())
             appeared = bool(old) and any(d not in old for d in h if d > now.date().isoformat())
-            title = "🔄 <b>Графік змінився</b>" if changed else "📅 <b>З'явився графік на завтра</b>"
+            title = "🔄 <b>Ква?! Обленерго переписало графік</b>" if changed else "📅 <b>Ква! З'явився графік на завтра</b>"
             if changed or appeared:
                 r = send(chat_id, title + "\n\n" + full_text(region, queue, now))
                 if r.get("error_code") == 403:  # користувач заблокував бота
@@ -292,9 +292,9 @@ def notify(state, regions, now):
             key = nxt.isoformat()
             if timedelta(0) < nxt - now <= timedelta(minutes=LEAD_MIN + 5) and key not in sub["notified"]:
                 if cur:
-                    text = f"🟢 Світло увімкнуть о {nxt:%H:%M} (через {fmt_delta(nxt - now)})"
+                    text = f"💚 Ква-ква! Світло дадуть о {nxt:%H:%M} (через {fmt_delta(nxt - now)}) — скоро знову світитимусь!"
                 else:
-                    text = f"🔴 Світло вимкнуть о {nxt:%H:%M} (через {fmt_delta(nxt - now)}) — заряджай телефон 🔋"
+                    text = f"⚡ Ква! Світло вимкнуть о {nxt:%H:%M} (через {fmt_delta(nxt - now)}). Заряджай усе, що квакає 🔋🐸"
                 r = send(chat_id, f"{text}\nЧерга {queue}")
                 if r.get("error_code") == 403:
                     sub["active"] = False

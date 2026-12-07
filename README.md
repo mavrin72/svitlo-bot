@@ -1,4 +1,6 @@
-# ⚡ svitlo-bot
+# 🐸⚡ Електрожаба (svitlo-bot)
+
+<img src="assets/avatar.png" width="160" align="right">
 
 Telegram-бот, який показує графік відключень світла і попереджає перед вимкненням та увімкненням.
 
