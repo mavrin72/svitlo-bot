@@ -70,9 +70,14 @@ def tg(method, **params):
     return _post(method, data)
 
 
+SILENT = False  # вмикає notify() для нічних сповіщень без звуку
+
+
 def send(chat_id, text, keyboard=None):
     params = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
               "disable_web_page_preview": "true"}
+    if SILENT:
+        params["disable_notification"] = "true"
     if keyboard:
         params["reply_markup"] = {"inline_keyboard": keyboard}
     return tg("sendMessage", **params)
@@ -87,6 +92,8 @@ def send_photo(chat_id, png, caption=""):
         return {"ok": True}
     boundary = uuid.uuid4().hex
     fields = {"chat_id": str(chat_id), "caption": caption, "parse_mode": "HTML"}
+    if SILENT:
+        fields["disable_notification"] = "true"
     body = b""
     for k, v in fields.items():
         body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").encode()
@@ -492,7 +499,7 @@ def my_text(sub, regions, hint=True):
         return "Поки ти ні за чим не стежиш.\nДодай чергу — і я квакну перед кожним вимкненням."
     lines = "\n".join(html_escape(item_name(it, regions)) for it in sub["items"])
     muted = "" if sub.get("active", True) else "\n\nЗараз мовчу. /start — і знову квакатиму."
-    tail = "\n\nТисни на чергу, щоб дати їй назву — «Дім», «Бабуся». ✕ — прибрати." if hint else ""
+    tail = "\n\nТисни на чергу, щоб дати їй назву — «Дім», «Робота», «Батьки». ✕ — прибрати." if hint else ""
     return "<b>Твої черги</b>\n" + lines + muted + tail
 
 
@@ -500,22 +507,99 @@ def my_keyboard(sub, regions):
     rows = [[{"text": item_name(it, regions), "callback_data": f"n:{i}"},
              {"text": "✕", "callback_data": f"d:{i}"}]
             for i, it in enumerate(sub["items"])]
-    rows.append([{"text": "+ Додати чергу", "callback_data": "regions"}])
+    rows.append([{"text": "+ Додати чергу", "callback_data": "regions"},
+                 {"text": "Сповіщення", "callback_data": "settings"}])
     if sub["items"]:
         rows.append([{"text": "Показати графік", "callback_data": "done", "style": "primary"}])
     return rows
 
 
-HELP = (
-    "/now — графік\n"
-    "/my — мої черги й назви для них\n"
-    "/stop — помовчати\n\n"
-    f"Квакну за {LEAD_MIN} хв до того, як світло зникне чи повернеться. "
-    "І коли обленерго перепише графік."
-)
+# ---------------------------------------------------------------- налаштування сповіщень
+
+LEADS = [0, 5, 10, 15, 30, 60, 120]   # 0 — у момент зміни
+MORNING = [6, 7, 8, 9]
+CFG_KEYS = {"off": "Перед вимкненням", "on": "Перед увімкненням",
+            "chg": "Зміни графіка", "tmr": "Графік на завтра", "night": "Вночі без звуку"}
+
+
+def cfg(sub):
+    c = sub.setdefault("cfg", {})
+    for k in ("off", "on", "chg", "tmr", "night"):
+        c.setdefault(k, True)
+    c.setdefault("leads", [LEAD_MIN])
+    c.setdefault("morning", None)
+    return c
+
+
+def lead_label(m):
+    return "у момент" if m == 0 else (f"{m // 60} год" if m >= 60 else f"{m} хв")
+
+
+def join_and(xs):
+    return xs[0] if len(xs) == 1 else ", ".join(xs[:-1]) + " і " + xs[-1]
+
+
+def settings_summary(sub):
+    c = cfg(sub)
+    what = [w for k, w in (("off", "вимкнення"), ("on", "увімкнення")) if c[k]]
+    leads = sorted(c["leads"], reverse=True)
+    if what and leads:
+        before = [("за " + lead_label(m)) if m else "у момент зміни" for m in leads]
+        line = f"Про {' й '.join(what)} квакну {join_and(before)}."
+    else:
+        line = "Про вимкнення й увімкнення мовчу."
+    extra = [w for k, w in (("chg", "коли графік переписують"), ("tmr", "коли з'являється графік на завтра"))
+             if c[k]]
+    if extra:
+        line += "\nЩе скажу, " + " і ".join(extra) + "."
+    if c["morning"] is not None:
+        line += f"\nЩоранку о {c['morning']:02d}:00 — графік на день."
+    if c["night"]:
+        line += "\nВночі (23–07) — без звуку."
+    if not sub.get("active", True):
+        line += "\n\nЗараз я на паузі."
+    return line
+
+
+def settings_text(sub):
+    return "<b>Сповіщення</b>\n" + settings_summary(sub)
+
+
+def settings_keyboard(sub):
+    c = cfg(sub)
+
+    def btn(text, on, data):
+        b = {"text": ("✓ " if on else "") + text, "callback_data": data}
+        if on:
+            b["style"] = "success"
+        return b
+
+    def tog(k):
+        return btn(CFG_KEYS[k], c[k], f"s:k:{k}")
+
+    chips = [btn(lead_label(m), m in c["leads"], f"s:l:{m}") for m in LEADS]
+    return [[tog("off"), tog("on")],
+            [{"text": "За скільки попередити · можна кілька", "callback_data": "noop"}],
+            chips[:4], chips[4:],
+            [tog("chg"), tog("tmr")],
+            [{"text": "Графік щоранку", "callback_data": "noop"}],
+            [btn("Ні", c["morning"] is None, "s:m:-")]
+            + [btn(f"{h}:00", c["morning"] == h, f"s:m:{h}") for h in MORNING],
+            [tog("night")],
+            [{"text": "Мої черги", "callback_data": "my"},
+             {"text": "Пауза" if sub.get("active", True) else "Увімкнути", "callback_data": "s:p"}]]
+
+
+def help_text(sub):
+    return ("/now — графік\n"
+            "/my — мої черги й назви для них\n"
+            "/settings — коли й про що квакати\n"
+            "/stop — помовчати\n\n" + settings_summary(sub))
+
 
 COMMANDS = [{"command": "now", "description": "Графік"},
             {"command": "my", "description": "Мої черги"},
+            {"command": "settings", "description": "Сповіщення"},
             {"command": "stop", "description": "Помовчати"}]
 
 
@@ -600,6 +684,8 @@ def handle_message(msg, subs, regions, now):
                  queue_keyboard(DEFAULT_REGION, regions[DEFAULT_REGION], sub))
         else:
             send(chat_id, "Яка область?", region_keyboard(regions, sub))
+    elif text in ("/settings", "/налаштування", "/notify"):
+        send(chat_id, settings_text(sub), settings_keyboard(sub))
     elif text in ("/my", "/queue", "/черги"):
         send(chat_id, my_text(sub, regions), my_keyboard(sub, regions))
     elif text == "/stop":
@@ -618,7 +704,7 @@ def handle_message(msg, subs, regions, now):
     elif text in ("/now", "/графік", "/today"):
         send_cards(chat_id, sub, regions, now)
     else:
-        send(chat_id, HELP)
+        send(chat_id, help_text(sub))
 
 
 def handle_callback(cq, subs, regions, now):
@@ -635,6 +721,23 @@ def handle_callback(cq, subs, regions, now):
         if cpu in regions:
             text, kb = grid_card(regions[cpu], queue, now, int(off))
             edit(chat_id, mid, kb, text)
+    elif data == "settings":
+        send(chat_id, settings_text(sub), settings_keyboard(sub))
+    elif data == "my":
+        send(chat_id, my_text(sub, regions), my_keyboard(sub, regions))
+    elif data.startswith("s:"):
+        c = cfg(sub)
+        kind, _, val = data[2:].partition(":")
+        if kind == "k" and val in CFG_KEYS:
+            c[val] = not c[val]
+        elif kind == "l" and val.isdigit() and int(val) in LEADS:
+            c["leads"] = sorted(set(c["leads"]) ^ {int(val)})
+        elif kind == "m":
+            c["morning"] = int(val) if val.isdigit() else None
+        elif kind == "p":
+            sub["active"] = not sub.get("active", True)
+            toast = "Квакатиму" if sub["active"] else "Мовчу, поки не ввімкнеш"
+        edit(chat_id, mid, settings_keyboard(sub), settings_text(sub))
     elif data == "regions":
         edit(chat_id, mid, region_keyboard(regions, sub), "Яка область?")
     elif data.startswith("r:"):
@@ -665,7 +768,7 @@ def handle_callback(cq, subs, regions, now):
             where = short_name(regions[it["region"]]) if it["region"] in regions else it["region"]
             cur = f"Зараз: «{html_escape(it['title'])}». " if it.get("title") else ""
             send(chat_id, f"Як назвати чергу <b>{it['queue']}</b> ({where})?\n"
-                          f"{cur}Напиши назву, наприклад «Дім». Номер черги я лишу поруч.\n"
+                          f"{cur}Напиши назву: «Дім», «Робота», «Батьки»… Номер черги я лишу поруч.\n"
                           "«-» — прибрати назву.")
     elif data.startswith("d:"):
         i = int(data[2:])
@@ -677,7 +780,7 @@ def handle_callback(cq, subs, regions, now):
         if sub["items"]:
             edit(chat_id, mid, [], my_text(sub, regions, hint=False))
             send_cards(chat_id, sub, regions, now, "Готово. Квакну перед кожною зміною.")
-            send(chat_id, HELP)
+            send(chat_id, help_text(sub))
         else:
             toast = "Спершу обери чергу"
 
@@ -689,40 +792,57 @@ def handle_callback(cq, subs, regions, now):
 
 # ---------------------------------------------------------------- сповіщення
 
+def warn_text(it, region, queue, cur, nxt, now, lead):
+    head = f"<b>{html_escape(disp(region, queue, it.get('title')))}</b>\n"
+    if lead == 0 and nxt - now <= timedelta(minutes=2):
+        return head + (f"{nxt:%H:%M} — за графіком дають світло. Перевір, чи вже є." if cur
+                       else f"{nxt:%H:%M} — за графіком світло вимикають. Тримайся.")
+    if cur:
+        return head + f"О {nxt:%H:%M} дадуть світло. Ще {fmt_delta(nxt - now)} — і все."
+    return head + f"О {nxt:%H:%M} світло вимкнуть. Лишилось {fmt_delta(nxt - now)} — заряджай усе, що квакає."
+
+
 def notify(state, regions, now):
+    global SILENT
+    today = now.date().isoformat()
     for chat_id in list(state.get("subs", {})):
         sub = get_sub(state["subs"], chat_id)
         if not sub.get("active", True):
             continue
+        c = cfg(sub)
         changed_pairs, appeared_pairs, warnings = [], [], []
         for it in sub["items"]:
             if it["region"] not in regions:
                 continue
             region, queue = regions[it["region"]], it["queue"]
-            # 1) графік змінився або з'явився графік на завтра
+            # 1) графік змінився або з'явився графік на завтра (хеш оновлюємо завжди)
             h = sched_hash(region, queue, now)
             old = it.get("hash") if isinstance(it.get("hash"), dict) else {}
             if any(d in old and old[d] != v for d, v in h.items()):
-                changed_pairs.append((region, queue))
-            elif old and any(d not in old for d in h if d > now.date().isoformat()):
-                appeared_pairs.append((region, queue))
+                if c["chg"]:
+                    changed_pairs.append((region, queue))
+            elif old and any(d not in old for d in h if d > today):
+                if c["tmr"]:
+                    appeared_pairs.append((region, queue))
             it["hash"] = h
 
-            # 2) попередження перед зміною стану
+            # 2) попередження перед зміною: кожен обраний час — окремо; якщо кілька «проспали» —
+            #    одне повідомлення, а не пачка
             cur, nxt = current_and_next(region, queue, now)
-            if cur is None or nxt is None:
+            if cur is None or nxt is None or not c["on" if cur else "off"]:
                 continue
-            key = nxt.isoformat()
-            if timedelta(0) < nxt - now <= timedelta(minutes=LEAD_MIN + 5) and key not in it["notified"]:
-                if cur:
-                    warnings.append(f"<b>{html_escape(disp(region, queue, it.get('title')))}</b>\nО {nxt:%H:%M} дадуть світло. "
-                                    f"Ще {fmt_delta(nxt - now)} — і все.")
-                else:
-                    warnings.append(f"<b>{html_escape(disp(region, queue, it.get('title')))}</b>\nО {nxt:%H:%M} світло вимкнуть. "
-                                    f"Лишилось {fmt_delta(nxt - now)} — заряджай усе, що квакає.")
-                it["notified"] = (it["notified"] + [key])[-20:]
+            left = nxt - now
+            due = [m for m in c["leads"]
+                   if timedelta(0) < left <= timedelta(minutes=m + 1.5)
+                   and f"{nxt.isoformat()}|{m}" not in it["notified"] and nxt.isoformat() not in it["notified"]]
+            if due:
+                warnings.append(warn_text(it, region, queue, cur, nxt, now, min(due)))
+                it["notified"] = (it["notified"] + [f"{nxt.isoformat()}|{m}" for m in due])[-40:]
 
+        morning = (c["morning"] is not None and now.hour == c["morning"]
+                   and sub.get("morning_sent") != today and sub["items"])
         try:
+            SILENT = c["night"] and (now.hour >= 23 or now.hour < 7)
             results = []
             if warnings:
                 results.append(send(chat_id, "\n\n".join(warnings)))
@@ -732,10 +852,15 @@ def notify(state, regions, now):
             if appeared_pairs:
                 results.append(send_grid_cards(chat_id, appeared_pairs, now,
                                                "<b>Є графік на завтра</b>", sub))
+            if morning:
+                sub["morning_sent"] = today
+                results.append(send_cards(chat_id, sub, regions, now, "Ква, ранок. Ось що сьогодні зі світлом."))
             if any(r and r.get("error_code") == 403 for r in results):  # бота заблокували
                 sub["active"] = False
         except Exception as e:
             print(f"notify {chat_id} failed: {e!r}")
+        finally:
+            SILENT = False
 
 
 # ---------------------------------------------------------------- main
