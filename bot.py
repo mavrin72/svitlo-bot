@@ -83,7 +83,7 @@ def send(chat_id, text, keyboard=None):
     return tg("sendMessage", **params)
 
 
-def send_photo(chat_id, png, caption=""):
+def send_photo(chat_id, png, caption="", keyboard=None):
     if not TOKEN:
         path = f"/tmp/dry_{chat_id}_{uuid.uuid4().hex[:6]}.png"
         with open(path, "wb") as f:
@@ -94,6 +94,8 @@ def send_photo(chat_id, png, caption=""):
     fields = {"chat_id": str(chat_id), "caption": caption, "parse_mode": "HTML"}
     if SILENT:
         fields["disable_notification"] = "true"
+    if keyboard:
+        fields["reply_markup"] = json.dumps({"inline_keyboard": keyboard}, ensure_ascii=False)
     body = b""
     for k, v in fields.items():
         body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").encode()
@@ -317,15 +319,18 @@ def widget_caption(region, queue, now, title=None):
     return f"{head}\n{st}{tail}"
 
 
-def send_widget(chat_id, region, queue, now, title=None):
+def send_widget(chat_id, region, queue, now, title=None, footer="", keyboard=None):
+    params = {}
+    if keyboard:
+        params["reply_markup"] = {"inline_keyboard": keyboard}
     return tg("sendWidget", chat_id=chat_id, html=widget_html(), chat_data=widget_data(region, queue, now, title),
-              caption=widget_caption(region, queue, now, title), parse_mode="HTML")
+              caption=widget_caption(region, queue, now, title) + footer, parse_mode="HTML", **params)
 
 
 WIDGET_OFF = False
 
 
-def send_image_card(chat_id, region, queue, now, title=None):
+def send_image_card(chat_id, region, queue, now, title=None, footer="", keyboard=None):
     """Віджет-картинкою: те саме, що й widget.html, але PNG (віджети Telegram поки закриті для ботів)."""
     try:
         from render import render_card
@@ -334,7 +339,7 @@ def send_image_card(chat_id, region, queue, now, title=None):
     except Exception as e:
         print(f"render failed: {e!r}")
         return {"ok": False, "description": f"render: {e!r}"}
-    return send_photo(chat_id, png, widget_caption(region, queue, now, title))
+    return send_photo(chat_id, png, widget_caption(region, queue, now, title) + footer, keyboard)
 
 
 def send_grid_cards(chat_id, pairs, now, caption="", sub=None):
@@ -342,15 +347,19 @@ def send_grid_cards(chat_id, pairs, now, caption="", sub=None):
     if caption:
         r = send(chat_id, caption)
     global WIDGET_OFF
-    for region, queue in pairs:
+    for n, (region, queue) in enumerate(pairs):
         title = item_title(sub, region, queue)
-        r = {"ok": False} if WIDGET_OFF else send_widget(chat_id, region, queue, now, title)
+        # під останньою карткою — коротко про сповіщення й кнопки, замість окремої довідки
+        last = sub is not None and n == len(pairs) - 1
+        footer = "\n\n<i>" + short_summary(sub) + "</i>" if last else ""
+        kb = card_keyboard() if last else None
+        r = {"ok": False} if WIDGET_OFF else send_widget(chat_id, region, queue, now, title, footer, kb)
         if "WIDGET_NOT_ALLOWED" in str(r.get("description")):
             WIDGET_OFF = True  # Telegram закрив віджети для ботів — більше не пробуємо до перезапуску
         if not r.get("ok") and r.get("error_code") != 403:  # клієнт/сервер без віджетів — кнопкова сітка
             if r.get("description"):
                 print(f"sendWidget failed: {r.get('error_code')} {r.get('description')}")
-            r = send_image_card(chat_id, region, queue, now, title)
+            r = send_image_card(chat_id, region, queue, now, title, footer, kb)
             if not r.get("ok"):
                 text, kb = grid_card(region, queue, now)
                 r = send(chat_id, text, kb)
@@ -590,6 +599,31 @@ def settings_keyboard(sub):
              {"text": "Пауза" if sub.get("active", True) else "Увімкнути", "callback_data": "s:p"}]]
 
 
+def short_summary(sub):
+    """Один рядок під графіком: коли квакну."""
+    c = cfg(sub)
+    if not sub.get("active", True):
+        return "Зараз мовчу"
+    obj = {(True, True): "зміни світла", (True, False): "вимкнення", (False, True): "увімкнення"}.get(
+        (c["off"], c["on"]))
+    times = [lead_label(m) for m in sorted(c["leads"], reverse=True) if m]
+    if not obj or not c["leads"]:
+        line = "Про світло не квакаю"
+    elif times:
+        line = f"Квакну за {join_and(times)} до {obj}" + (" і в момент" if 0 in c["leads"] else "")
+    else:
+        line = f"Квакну в момент {obj}"
+    if c["night"] and line.startswith("Квакну"):
+        line += " · вночі тихо"
+    return line
+
+
+def card_keyboard():
+    return [[{"text": "Оновити", "callback_data": "now"},
+             {"text": "Мої черги", "callback_data": "my"},
+             {"text": "Сповіщення", "callback_data": "settings"}]]
+
+
 def help_text(sub):
     return ("/now — графік\n"
             "/my — мої черги й назви для них\n"
@@ -721,6 +755,8 @@ def handle_callback(cq, subs, regions, now):
         if cpu in regions:
             text, kb = grid_card(regions[cpu], queue, now, int(off))
             edit(chat_id, mid, kb, text)
+    elif data == "now":
+        send_cards(chat_id, sub, regions, now)
     elif data == "settings":
         send(chat_id, settings_text(sub), settings_keyboard(sub))
     elif data == "my":
@@ -780,7 +816,6 @@ def handle_callback(cq, subs, regions, now):
         if sub["items"]:
             edit(chat_id, mid, [], my_text(sub, regions, hint=False))
             send_cards(chat_id, sub, regions, now, "Готово. Квакну перед кожною зміною.")
-            send(chat_id, help_text(sub))
         else:
             toast = "Спершу обери чергу"
 
