@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -261,12 +262,14 @@ HELP = (
 
 # ---------------------------------------------------------------- обробка повідомлень
 
-def handle_updates(state, regions, now):
-    params = {"timeout": 0, "allowed_updates": ["message", "callback_query"]}
+def handle_updates(state, regions, now, wait=0):
+    params = {"timeout": wait, "allowed_updates": ["message", "callback_query"]}
     if state.get("offset"):
         params["offset"] = state["offset"]
     resp = tg("getUpdates", **params)
     if not resp.get("ok"):
+        if wait:
+            time.sleep(3)  # не крутити цикл впритул при збої мережі
         return
     subs = state.setdefault("subs", {})
     for upd in resp.get("result", []):
@@ -410,6 +413,13 @@ def notify(state, regions, now):
 
 # ---------------------------------------------------------------- main
 
+def save_state(state):
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, STATE_FILE)
+
+
 def main():
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
@@ -417,16 +427,36 @@ def main():
     except (FileNotFoundError, json.JSONDecodeError):
         state = {}
 
-    now = datetime.now(TZ)
+    fixed_now = None
     if len(sys.argv) > 2 and sys.argv[1] == "--now":  # для тестів: --now 2026-12-07T19:40
-        now = datetime.fromisoformat(sys.argv[2]).replace(tzinfo=TZ)
+        fixed_now = datetime.fromisoformat(sys.argv[2]).replace(tzinfo=TZ)
+    now = fixed_now or datetime.now(TZ)
 
     regions = load_data()
-    handle_updates(state, regions, now)
-    notify(state, regions, now)
+    loop_min = int(os.environ.get("LOOP_MINUTES", "0"))
+    if loop_min and TOKEN and not fixed_now:
+        # довгий режим: слухаємо Telegram у реальному часі (long polling)
+        deadline = time.time() + loop_min * 60
+        last_notify = last_data = time.time()
+        notify(state, regions, datetime.now(TZ))
+        while time.time() < deadline:
+            handle_updates(state, regions, datetime.now(TZ), wait=25)
+            save_state(state)
+            if time.time() - last_data > 300:
+                try:
+                    regions = load_data()
+                except Exception as e:
+                    print(f"load_data failed: {e!r}")
+                last_data = time.time()
+            if time.time() - last_notify > 60:
+                notify(state, regions, datetime.now(TZ))
+                save_state(state)
+                last_notify = time.time()
+    else:
+        handle_updates(state, regions, now)
+        notify(state, regions, now)
 
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=1)
+    save_state(state)
     subs = state.get("subs", {}).values()
     active = sum(1 for s in subs if s.get("active", True) and s.get("items"))
     print(f"ok: {active} active subscribers")

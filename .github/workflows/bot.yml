@@ -19,7 +19,7 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -43,6 +43,7 @@ jobs:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           LEAD_MINUTES: "30"
           DEFAULT_REGION: khmelnytska-oblast
+          LOOP_MINUTES: "50"   # слухаємо Telegram 50 хв, далі cron підхоплює наступним запуском
         run: python bot.py
 
       - name: Save state
