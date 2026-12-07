@@ -352,7 +352,7 @@ ROWS = [("Ніч", 0), ("Ранок", 6), ("День", 12), ("Вечір", 18)]
 
 
 def rich_table(day, cur_hour=None):
-    """Таблиця 4×6: години зі світлом — під маркером, поточна — жирна й підкреслена, ½ — світло пів години."""
+    """Таблиця 4×6: світло є — жирне, немає — закреслене, поточна — підкреслена, ½ — світло пів години."""
     out = "<table compact>"
     for name, start in ROWS:
         out += f"<tr><th align='left'>{name}</th>"
@@ -360,10 +360,9 @@ def rich_table(day, cur_hour=None):
             a, b = day.get(f"{h:02d}:00"), day.get(f"{h:02d}:30")
             on = [x is not None and x != OFF for x in (a, b)]
             txt = f"{h:02d}" + ("<sup>½</sup>" if on[0] != on[1] else "")
-            if any(on):
-                txt = f"<mark>{txt}</mark>"
+            txt = f"<b>{txt}</b>" if any(on) else f"<s>{txt}</s>"
             if h == cur_hour:
-                txt = f"<b><u>{txt}</u></b>"
+                txt = f"<u>{txt}</u>"
             out += f"<td align='center'>{txt}</td>"
         out += "</tr>"
     return out + "</table>"
@@ -397,7 +396,7 @@ def rich_html(region, queue, now):
             body += block
         else:
             body += f"<details><summary>Завтра, {d.day} {MONTHS[d.month - 1]} · {summary}</summary>{block}</details>"
-    return head + top + body
+    return head + top + body + "<footer><b>Жирне</b> — світло є · <s>закреслене</s> — немає · <u>підкреслене</u> — зараз</footer>"
 
 
 def send_rich(chat_id, region, queue, now):
