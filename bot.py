@@ -693,15 +693,18 @@ COMMANDS = [{"command": "now", "description": "Графік"},
 
 def admin_menu(chat_id):
     """Команду /stats бачить у меню лише адмінський чат."""
-    tg("setMyCommands", commands=COMMANDS + [{"command": "stats", "description": "Хто користується"}],
+    return tg("setMyCommands", commands=COMMANDS + [{"command": "stats", "description": "Хто користується"}],
        scope={"type": "chat", "chat_id": int(chat_id)})
 
 
 def setup_bot(state=None):
     """Меню команд і опис бота — дешево, тож просто ставимо на кожному запуску."""
     tg("setMyCommands", commands=COMMANDS)
+    print(f"admin chat configured: {'yes' if ADMIN_CHAT.lstrip('-').isdigit() else ('invalid' if ADMIN_CHAT else 'no')}")
     if ADMIN_CHAT:
-        admin_menu(ADMIN_CHAT)
+        r = admin_menu(ADMIN_CHAT)
+        if not r.get("ok"):
+            print(f"admin menu failed: {r.get('description')}")
     tg("setMyShortDescription", short_description="Квакну, коли зникне й повернеться світло.")
     tg("setMyDescription", description="Електрожаба сидить на стовпі й знає графіки відключень. "
                                        "Обери чергу — і я попереджу перед кожною зміною.")
