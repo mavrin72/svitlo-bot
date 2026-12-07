@@ -320,6 +320,32 @@ def send_grid_cards(chat_id, pairs, now, caption=""):
     return r
 
 
+# ---------------------------------------------------------------- підписки
+
+def get_sub(subs, chat_id):
+    sub = subs.get(chat_id)
+    if sub is None:
+        sub = subs[chat_id] = {"active": True, "items": []}
+    if "items" not in sub:  # міграція зі старого формату (одна черга)
+        old = sub
+        sub = subs[chat_id] = {"active": old.get("active", True), "items": []}
+        if old.get("region"):
+            sub["items"].append({"region": old["region"], "queue": old["queue"],
+                                 "hash": {}, "notified": old.get("notified", [])})
+    return sub
+
+
+def find_item(sub, cpu, queue):
+    for i, it in enumerate(sub["items"]):
+        if it["region"] == cpu and it["queue"] == queue:
+            return i
+    return None
+
+
+def valid_pairs(sub, regions):
+    return [(regions[it["region"]], it["queue"]) for it in sub["items"] if it["region"] in regions]
+
+
 def send_cards(chat_id, sub, regions, now, caption=""):
     pairs = valid_pairs(sub, regions)
     if not pairs:
