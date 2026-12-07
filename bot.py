@@ -309,16 +309,37 @@ def send_widget(chat_id, region, queue, now):
               caption=widget_caption(region, queue, now), parse_mode="HTML")
 
 
+WIDGET_OFF = False
+
+
+def send_image_card(chat_id, region, queue, now):
+    """Віджет-картинкою: те саме, що й widget.html, але PNG (віджети Telegram поки закриті для ботів)."""
+    try:
+        from render import render_card
+        d = json.loads(widget_data(region, queue, now))
+        png = render_card(d["n"], now, d["s"][0], d["s"][1])
+    except Exception as e:
+        print(f"render failed: {e!r}")
+        return {"ok": False, "description": f"render: {e!r}"}
+    return send_photo(chat_id, png, widget_caption(region, queue, now))
+
+
 def send_grid_cards(chat_id, pairs, now, caption=""):
     r = None
     if caption:
         r = send(chat_id, caption)
+    global WIDGET_OFF
     for region, queue in pairs:
-        r = send_widget(chat_id, region, queue, now)
+        r = {"ok": False} if WIDGET_OFF else send_widget(chat_id, region, queue, now)
+        if "WIDGET_NOT_ALLOWED" in str(r.get("description")):
+            WIDGET_OFF = True  # Telegram закрив віджети для ботів — більше не пробуємо до перезапуску
         if not r.get("ok") and r.get("error_code") != 403:  # клієнт/сервер без віджетів — кнопкова сітка
-            print(f"sendWidget failed: {r.get('error_code')} {r.get('description')}")
-            text, kb = grid_card(region, queue, now)
-            r = send(chat_id, text, kb)
+            if r.get("description"):
+                print(f"sendWidget failed: {r.get('error_code')} {r.get('description')}")
+            r = send_image_card(chat_id, region, queue, now)
+            if not r.get("ok"):
+                text, kb = grid_card(region, queue, now)
+                r = send(chat_id, text, kb)
     return r
 
 
