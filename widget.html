@@ -1,15 +1,25 @@
 <style>
-:root{--am:#eaa630;--amd:rgba(234,166,48,.3);--ln:rgba(0,0,0,.07);--lnd:rgba(0,0,0,.035);--dim:rgba(0,0,0,.25)}
-@media (prefers-color-scheme:dark){:root{--am:#f0b43c;--amd:rgba(240,180,60,.16);--ln:rgba(255,255,255,.09);--lnd:rgba(255,255,255,.045);--dim:rgba(255,255,255,.25)}}
-body{margin:0;padding:18px 18px 16px;font-family:system-ui,sans-serif;color:var(--tg-theme-text-color)}
-.top{display:flex;justify-content:space-between;gap:10px;font-size:13px;color:var(--tg-theme-hint-color)}
+:root{--tx:#14161a;--hint:#8e939b;--am:#eaa630;--amd:rgba(234,166,48,.28);--ln:rgba(0,0,0,.07);--lnd:rgba(0,0,0,.035);--dim:rgba(0,0,0,.25)}
+html,body{background:#fff}
+body{margin:0;padding:18px 18px 16px;font-family:system-ui,sans-serif;color:var(--tx)}
+.hw{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px}
+.hw>div{min-width:0}
+#bl{flex:none;width:40px;height:40px}
+#bl path,#bl line{fill:none;stroke:#c5c9cf;stroke-width:1.3;stroke-linecap:round;stroke-linejoin:round}
+#bl .ry{display:none}
+#bl.on .gl{fill:#ffd977;stroke:#d99a1e}
+#bl.on .bs{stroke:#b9861f}
+#bl.on .ry{display:block;stroke:#eaa630;animation:gl 2.4s ease-in-out infinite}
+@keyframes gl{50%{opacity:.35}}
+@media (prefers-reduced-motion:reduce){#bl.on .ry{animation:none}}
+.top{display:flex;justify-content:space-between;gap:10px;font-size:13px;color:var(--hint)}
 .top>span{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .tb{display:flex;gap:12px;flex:none}
-.tb button{border:0;margin:0;padding:0;background:transparent;font-size:13px;color:var(--tg-theme-hint-color)}
-.tb button.a{color:var(--tg-theme-text-color)}
-.hero{font-size:26px;font-weight:300;letter-spacing:-.5px;line-height:1.2;margin:18px 0 4px}
+.tb button{border:0;margin:0;padding:0;background:transparent;font-size:13px;color:var(--hint)}
+.tb button.a{color:var(--tx)}
+.hero{font-size:23px;font-weight:300;letter-spacing:-.5px;line-height:1.2;margin:0 0 4px}
 .hero b{font-weight:500}
-.sub{font-size:14px;color:var(--tg-theme-hint-color)}
+.sub{font-size:14px;color:var(--hint)}
 .rw{display:grid;grid-template-columns:repeat(12,1fr);gap:0 5px;margin-top:26px}
 .rw+.rw{margin-top:14px}
 .h{display:flex;flex-direction:column;align-items:center}
@@ -18,18 +28,17 @@ body{margin:0;padding:18px 18px 16px;font-family:system-ui,sans-serif;color:var(
 .br i.n{background:var(--am)}
 .p .br i{background:var(--lnd)}.p .br i.n{background:var(--amd)}
 .br i.x{background:transparent;box-shadow:inset 0 0 0 1px var(--ln)}
-.h span{margin-top:6px;font-size:11px;color:var(--tg-theme-hint-color);font-variant-numeric:tabular-nums}
+.h span{margin-top:6px;font-size:11px;color:var(--hint);font-variant-numeric:tabular-nums}
 .h.p span{color:var(--dim)}
-.h.c span{color:var(--tg-theme-text-color);font-weight:600}
+.h.c span{color:var(--tx);font-weight:600}
 .h u{width:4px;height:4px;border-radius:2px;margin-top:3px;background:transparent}
-.h.c u{background:var(--tg-theme-text-color)}
-.ls{margin-top:20px;padding-top:14px;border-top:1px solid var(--ln);font-size:13px;color:var(--tg-theme-hint-color);font-variant-numeric:tabular-nums}
-.ls p{margin:4px 0 0;display:flex;flex-wrap:wrap;gap:2px 18px;font-size:15px;color:var(--tg-theme-text-color)}
+.h.c u{background:var(--tx)}
+.ls{margin-top:20px;padding-top:14px;border-top:1px solid var(--ln);font-size:13px;color:var(--hint);font-variant-numeric:tabular-nums}
+.ls p{margin:4px 0 0;display:flex;flex-wrap:wrap;gap:2px 18px;font-size:15px;color:var(--tx)}
 .ls p span.p{color:var(--dim)}
 </style>
 <div class=top><span id=nm></span><div class=tb><button id=b0>Сьогодні</button><button id=b1>Завтра</button></div></div>
-<div class=hero id=hr></div>
-<div class=sub id=sb></div>
+<div class=hw><div><div class=hero id=hr></div><div class=sub id=sb></div></div><svg id=bl viewBox="0 0 24 24"><g class=ry><line x1=12 y1=.8 x2=12 y2=2.2 /><line x1=4.2 y1=4 x2=5.2 y2=5 /><line x1=19.8 y1=4 x2=18.8 y2=5 /><line x1=1.6 y1=10.5 x2=3 y2=10.5 /><line x1=21 y1=10.5 x2=22.4 y2=10.5 /></g><path class=gl d="M12 4.5a6 6 0 0 0-3.6 10.8c.6.5 1.1 1.2 1.1 2V18h5v-.7c0-.8.5-1.5 1.1-2A6 6 0 0 0 12 4.5z"/><path class=bs d="M9.8 20.2h4.4M10.6 22.2h2.8"/></svg></div>
 <div class=rw id=r0></div>
 <div class=rw id=r1></div>
 <div class=ls id=ls></div>
@@ -51,6 +60,7 @@ function render(){
   if(!u)sel=0;
   $("b0").className=sel?"":"a";$("b1").className=sel?"a":"";
   var i0=Math.floor(nm/30),c=t?t.charAt(i0):"-",hr=$("hr"),sb=$("sb");
+  $("bl").setAttribute("class",c=="0"?"on":"");
   if(c=="-"){hr.textContent="Графіка немає";sb.textContent=t?"На цей час даних немає":"Дані застаріли, надішли /now"}
   else{
     var all=t+(u||""),nx=-1;
