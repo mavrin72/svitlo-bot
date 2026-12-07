@@ -55,7 +55,7 @@ def _post(method, data, headers=None):
         return {"ok": False, "error_code": e.code, "description": body}
     except urllib.error.URLError as e:
         print(f"Telegram {method} network error: {e.reason}")
-        return {"ok": False}
+        return {"ok": False, "description": f"network error: {e.reason}"}
 
 
 def tg(method, **params):
