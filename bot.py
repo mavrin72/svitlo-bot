@@ -188,107 +188,88 @@ def hm(minutes):
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
-def bar(intervals, now_min=None):
-    """Дві стрічки по 12 год (символ = 30 хв): █ світла нема, ░ світло є, ▼ — зараз."""
-    cells = ["░"] * 48
-    for a, b, off in intervals:
-        if off:
-            for i in range(a // 30, min(48, b // 30)):
-                cells[i] = "█"
-    rows = []
-    for half in (0, 1):
-        row = "".join(cells[half * 24:(half + 1) * 24])
-        mark = ""
-        if now_min is not None and half * 720 <= now_min < (half + 1) * 720:
-            mark = "\n" + " " * ((now_min - half * 720) // 30) + "▲"
-        rows.append(f"{half * 12:02d}{' ' * 9}{half * 12 + 6:02d}{' ' * 9}{half * 12 + 12:02d}\n{row}{mark}")
-    return "\n".join(rows)
+MONTHS = ["січ.", "лют.", "бер.", "квіт.", "трав.", "черв.", "лип.", "серп.", "вер.", "жовт.", "лист.", "груд."]
 
 
-def text_card(region, queue, now):
+def ranges_text(iv):
+    offs = [x for x in iv if x[2]]
+    if not offs:
+        return "🟢 відключень немає"
+    return "🔴 " + " · ".join(f"{hm(a)}–{hm(b)}" for a, b, _ in offs)
+
+
+def grid_card(region, queue, now, offset=0):
+    """(текст, клавіатура): сітка 4×6 по годинах. Колір кнопки: зелена — світло, червона — нема, синя — зараз."""
+    cpu = region["cpu"]
     cur, nxt = current_and_next(region, queue, now)
-    head = f"🔌 <b>{label(region, queue)}</b>"
     if cur is None:
         status = "❔ Графіка поки немає"
     elif nxt is None:
-        status = "🔴 Світла немає" if cur else "🟢 Світло є"
+        status = "🔴 <b>Світла немає</b>" if cur else "🟢 <b>Світло є</b>"
     elif cur:
-        status = f"🔴 <b>Світла немає</b> — дадуть о <b>{nxt:%H:%M}</b> (через {fmt_delta(nxt - now)})"
+        status = f"🔴 <b>Світла немає</b> · дадуть о <b>{nxt:%H:%M}</b> (через {fmt_delta(nxt - now)})"
     else:
-        status = f"🟢 <b>Світло є</b> — вимкнуть о <b>{nxt:%H:%M}</b> (через {fmt_delta(nxt - now)})"
-    parts = [head, status]
-    for offset, name in ((0, "Сьогодні"), (1, "Завтра")):
-        d = (now + timedelta(days=offset)).date()
-        iv = day_intervals(region, queue, d)
-        if iv is None:
-            if offset == 0:
-                continue
-            parts.append(f"\n<b>{name}</b> — графіка ще немає")
-            continue
-        offs = [x for x in iv if x[2]]
-        total = sum(b - a for a, b, _ in offs)
-        if offs:
-            lines = "\n".join(f"🔴 {hm(a)}–{hm(b)}  ({fmt_delta(timedelta(minutes=b - a))})" for a, b, _ in offs)
-            summary = f"без світла {fmt_delta(timedelta(minutes=total))}"
+        status = f"🟢 <b>Світло є</b> · вимкнуть о <b>{nxt:%H:%M}</b> (через {fmt_delta(nxt - now)})"
+
+    days = []
+    for o in (0, 1):
+        d = (now + timedelta(days=o)).date()
+        if slots(region, queue, d.isoformat()):
+            days.append((o, d))
+    if offset not in [o for o, _ in days]:
+        offset = days[0][0] if days else 0
+    d = (now + timedelta(days=offset)).date()
+    day = slots(region, queue, d.isoformat()) or {}
+
+    lines = [f"🔌 <b>{short_name(region)} · черга {queue}</b>", status]
+    iv = day_intervals(region, queue, d)
+    if iv:
+        lines.append(f"\n<b>{'Сьогодні' if offset == 0 else 'Завтра'}:</b> {ranges_text(iv)}")
+
+    kb = []
+    if len(days) > 1:
+        kb.append([{"text": ("• " if o == offset else "") + f"{dd.day} {MONTHS[dd.month - 1]}",
+                    "callback_data": f"g:{cpu}:{queue}:{o}"} for o, dd in days])
+    row = []
+    for h in range(24):
+        pair = [day.get(f"{h:02d}:00"), day.get(f"{h:02d}:30")]
+        offn = sum(1 for x in pair if x == OFF)
+        is_now = offset == 0 and h == now.hour
+        if not day:
+            emoji, style = "▫️", None
+        elif offn == 2:
+            emoji, style = "🔴", "danger"
+        elif offn == 0:
+            emoji, style = "🟢", "success"
         else:
-            lines, summary = "🟢 Відключень немає", "світло цілий день"
-        chart = f"<pre>{bar(iv, now.hour * 60 + now.minute if offset == 0 else None)}</pre>"
-        block = f"\n<b>{name}</b> · {summary}\n{lines}\n{chart}"
-        parts.append(f"<blockquote expandable>{block.strip()}</blockquote>" if offset else block)
-    return "\n".join(parts)
+            emoji, style = "🟠", None
+        if is_now:
+            style = "primary"
+        btn = {"text": f"{'📍' if is_now else emoji}{h:02d}", "callback_data": "noop"}
+        if style:
+            btn["style"] = style
+        row.append(btn)
+        if len(row) == 6:
+            kb.append(row)
+            row = []
+    return "\n".join(lines), kb
 
 
-def text_cards(pairs, now):
-    return "\n\n".join(text_card(r, q, now) for r, q in pairs)
-
-
-def send_text_cards(chat_id, pairs, now, caption=""):
-    """Шлемо красиві текстові картки; ділимо на повідомлення до ліміту Telegram (4096)."""
-    chunks, cur = [], caption + "\n\n" if caption else ""
-    for r, q in pairs:
-        t = text_card(r, q, now) + "\n\n"
-        if len(cur) + len(t) > 3800 and cur.strip():
-            chunks.append(cur.strip())
-            cur = ""
-        cur += t
-    chunks.append(cur.strip())
+def send_grid_cards(chat_id, pairs, now, caption=""):
     r = None
-    for c in chunks:
-        r = send(chat_id, c)
+    if caption:
+        r = send(chat_id, caption)
+    for region, queue in pairs:
+        text, kb = grid_card(region, queue, now)
+        r = send(chat_id, text, kb)
     return r
-
-
-# ---------------------------------------------------------------- підписки
-
-def get_sub(subs, chat_id):
-    sub = subs.get(chat_id)
-    if sub is None:
-        sub = subs[chat_id] = {"active": True, "items": []}
-    if "items" not in sub:  # міграція зі старого формату (одна черга)
-        old = sub
-        sub = subs[chat_id] = {"active": old.get("active", True), "items": []}
-        if old.get("region"):
-            sub["items"].append({"region": old["region"], "queue": old["queue"],
-                                 "hash": {}, "notified": old.get("notified", [])})
-    return sub
-
-
-def find_item(sub, cpu, queue):
-    for i, it in enumerate(sub["items"]):
-        if it["region"] == cpu and it["queue"] == queue:
-            return i
-    return None
-
-
-def valid_pairs(sub, regions):
-    return [(regions[it["region"]], it["queue"]) for it in sub["items"] if it["region"] in regions]
 
 
 def send_cards(chat_id, sub, regions, now, caption=""):
     pairs = valid_pairs(sub, regions)
     if not pairs:
         return send(chat_id, "Ква? Ти ще не обрав жодної черги — тисни /start")
-    return send_text_cards(chat_id, pairs, now, caption)
+    return send_grid_cards(chat_id, pairs, now, caption)
 
 
 # ---------------------------------------------------------------- клавіатури й тексти
@@ -404,7 +385,14 @@ def handle_callback(cq, subs, regions, now):
     sub = get_sub(subs, chat_id)
     toast = None
 
-    if data == "regions":
+    if data == "noop":
+        pass
+    elif data.startswith("g:"):
+        _, cpu, queue, off = data.split(":", 3)
+        if cpu in regions:
+            text, kb = grid_card(regions[cpu], queue, now, int(off))
+            edit(chat_id, mid, kb, text)
+    elif data == "regions":
         edit(chat_id, mid, region_keyboard(regions, sub), "З якого болота? Обери область 🐸")
     elif data.startswith("r:"):
         cpu = data[2:]
@@ -486,10 +474,10 @@ def notify(state, regions, now):
             if warnings:
                 results.append(send(chat_id, "Ква! 🐸\n\n" + "\n\n".join(warnings)))
             if changed_pairs:
-                results.append(send_text_cards(chat_id, changed_pairs, now,
+                results.append(send_grid_cards(chat_id, changed_pairs, now,
                                                "🔄 <b>Ква?! Обленерго переписало графік</b>"))
             if appeared_pairs:
-                results.append(send_text_cards(chat_id, appeared_pairs, now,
+                results.append(send_grid_cards(chat_id, appeared_pairs, now,
                                                "📅 <b>Ква! З'явився графік на завтра</b>"))
             if any(r and r.get("error_code") == 403 for r in results):  # бота заблокували
                 sub["active"] = False
