@@ -255,13 +255,68 @@ def grid_card(region, queue, now, offset=0):
     return "\n".join(lines), kb
 
 
+WIDGET_HTML = None
+
+
+def widget_html():
+    global WIDGET_HTML
+    if WIDGET_HTML is None:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "widget.html"), encoding="utf-8") as f:
+            WIDGET_HTML = f.read()
+    return WIDGET_HTML
+
+
+def widget_data(region, queue, now):
+    """Стан віджета (chat_data, до 1 КБ): назва, зсув часового поясу, дати й по 48 символів на день:
+    1 — світла немає, 0 — є, - — невідомо."""
+    dates, strs = [], []
+    for off in (0, 1):
+        d = (now + timedelta(days=off)).date()
+        day = slots(region, queue, d.isoformat())
+        if not day:
+            dates.append(None)
+            strs.append(None)
+            continue
+        row = ""
+        for i in range(48):
+            v = day.get(f"{i // 2:02d}:{30 * (i % 2):02d}")
+            row += "-" if v is None else ("1" if v == OFF else "0")
+        dates.append(d.isoformat())
+        strs.append(row)
+    name = region["name_ua"].replace(" область", "")
+    return json.dumps({"n": f"{name} · {queue}", "o": int(now.utcoffset().total_seconds() // 60),
+                       "d": dates, "s": strs}, ensure_ascii=False, separators=(",", ":"))
+
+
+def widget_caption(region, queue, now):
+    """Текстовий підпис: його видно в списку чатів, у сповіщенні й там, де віджетів ще немає."""
+    cur, nxt = current_and_next(region, queue, now)
+    head = f"<b>{short_name(region)}, черга {queue}</b>"
+    if cur is None:
+        return head + "\nГрафіка поки немає"
+    st = "Світла немає" if cur else "Світло є"
+    if nxt:
+        st += f" — {'увімкнуть' if cur else 'вимкнуть'} о {nxt:%H:%M}, через {fmt_delta(nxt - now)}"
+    iv = day_intervals(region, queue, now.date())
+    offs = [x for x in (iv or []) if x[2]]
+    tail = ("\nСьогодні без світла: " + ", ".join(f"{hm(a)}–{hm(b)}" for a, b, _ in offs)) if offs else ""
+    return f"{head}\n{st}{tail}"
+
+
+def send_widget(chat_id, region, queue, now):
+    return tg("sendWidget", chat_id=chat_id, html=widget_html(), chat_data=widget_data(region, queue, now),
+              caption=widget_caption(region, queue, now), parse_mode="HTML")
+
+
 def send_grid_cards(chat_id, pairs, now, caption=""):
     r = None
     if caption:
         r = send(chat_id, caption)
     for region, queue in pairs:
-        text, kb = grid_card(region, queue, now)
-        r = send(chat_id, text, kb)
+        r = send_widget(chat_id, region, queue, now)
+        if not r.get("ok") and r.get("error_code") != 403:  # клієнт/сервер без віджетів — кнопкова сітка
+            text, kb = grid_card(region, queue, now)
+            r = send(chat_id, text, kb)
     return r
 
 

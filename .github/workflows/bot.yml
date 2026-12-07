@@ -6,7 +6,7 @@ on:
   workflow_dispatch: {}
   push:
     branches: [main]
-    paths: ["bot.py", "render.py", "requirements.txt", ".github/workflows/bot.yml"]
+    paths: ["bot.py", "widget.html", "render.py", "requirements.txt", ".github/workflows/bot.yml"]
 
 concurrency:
   group: svitlo-bot
