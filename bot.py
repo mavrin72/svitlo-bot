@@ -13,6 +13,7 @@
 """
 
 import hashlib
+from html import escape as html_escape
 import json
 import os
 import sys
@@ -347,6 +348,29 @@ def valid_pairs(sub, regions):
     return [(regions[it["region"]], it["queue"]) for it in sub["items"] if it["region"] in regions]
 
 
+def widget_test(chat_id, sub, regions, now):
+    """Діагностика: шлемо віджети від найпростішого до нашого і звітуємо, що пройшло."""
+    pairs = valid_pairs(sub, regions)
+    full = widget_html()
+    data = widget_data(*pairs[0], now) if pairs else None
+    cases = [
+        ("мінімальний", {"html": "<p>Ква</p>"}),
+        ("мінімальний + підпис", {"html": "<p>Ква</p>", "caption": "тест"}),
+        ("мінімальний + protect_content", {"html": "<p>Ква</p>", "protect_content": "true"}),
+        ("наш без даних", {"html": full}),
+    ]
+    if data:
+        cases.append(("наш з даними", {"html": full, "chat_data": data}))
+    report = []
+    for name, params in cases:
+        r = tg("sendWidget", chat_id=chat_id, **params)
+        report.append(f"{name}: " + ("ok" if r.get("ok") else f"{r.get('error_code')} {r.get('description', '')}"))
+    me = tg("getMe")
+    report.append(f"getMe: {json.dumps(me.get('result', me), ensure_ascii=False)[:600]}")
+    print("widgettest:", report)
+    return send(chat_id, "<b>Тест віджетів</b>\n" + "\n".join(html_escape(x) for x in report))
+
+
 def send_cards(chat_id, sub, regions, now, caption=""):
     pairs = valid_pairs(sub, regions)
     if not pairs:
@@ -481,6 +505,8 @@ def handle_message(msg, subs, regions, now):
     elif text == "/stop":
         sub["active"] = False
         send(chat_id, "Мовчу. /start — і я знову на зв'язку.")
+    elif text == "/widgettest":
+        widget_test(chat_id, sub, regions, now)
     elif text in ("/now", "/графік", "/today"):
         send_cards(chat_id, sub, regions, now)
     else:
