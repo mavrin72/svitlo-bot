@@ -115,7 +115,7 @@ def off_ranges(day):
     return rows, tot
 
 
-def hours_grid(c, y, day, now_min):
+def hours_grid(c, y, day, now_min, mark=None):
     """Дві смуги по 12 годин; кожна година — дві половинки. Повертає нову y."""
     gap = 5
     cw = (W - 2 * PAD - gap * 11) / 12
@@ -134,6 +134,8 @@ def hours_grid(c, y, day, now_min):
                     c.rect(bx, y, bx + hw, y + 26, 3, fill=AMBER_D if past else AMBER)
                 else:
                     c.rect(bx, y, bx + hw, y + 26, 3, fill=LINE_D if past else LINE)
+                if mark and mark[q * 2 + hf] == "1":  # що змінилось — темна риска над половинкою
+                    c.rect(bx, y - 6, bx + hw, y - 3, 1.5, fill=TX)
             col, wt = (TX, 700) if cur else ((DIM if past else HINT), 500)
             c.text(x + cw / 2, y + 32, p2(q), 10.5, wt, col, anchor="mt")
             if cur:
@@ -142,7 +144,7 @@ def hours_grid(c, y, day, now_min):
     return y - 4
 
 
-def intervals(c, y, day, now_min):
+def intervals(c, y, day, now_min, mark=None):
     c.line([(PAD, y), (W - PAD, y)], LINE, 1 / S * 2)
     y += 14
     if not day:
@@ -153,6 +155,10 @@ def intervals(c, y, day, now_min):
         c.text(PAD, y, "Відключень не заплановано", 13, 500, HINT)
         return y + 20
     c.text(PAD, y, f"Без світла · {dur(tot)}", 13, 500, HINT)
+    if mark and "1" in mark:
+        tw = c.width("змінилось", 13, 500)
+        c.text(W - PAD, y, "змінилось", 13, 500, HINT, anchor="ra")
+        c.rect(W - PAD - tw - 22, y + 7, W - PAD - tw - 8, y + 10, 1.5, fill=TX)
     y += 22
     x = PAD
     for a, b in rows:
@@ -165,7 +171,7 @@ def intervals(c, y, day, now_min):
     return y + 24
 
 
-def render_card(name, now, today, tomorrow):
+def render_card(name, now, today, tomorrow, marks=(None, None)):
     """name — «Хмельницька · 1.1»; today/tomorrow — по 48 символів (1 — немає світла, 0 — є, - — невідомо)
     або None. Повертає PNG."""
     nm = now.hour * 60 + now.minute
@@ -216,8 +222,8 @@ def render_card(name, now, today, tomorrow):
     bulb(c, W - PAD - 40, y + 2, cur == "0")
     y += 70
 
-    y = hours_grid(c, y, today, nm)
-    y = intervals(c, y + 6, today, nm)
+    y = hours_grid(c, y, today, nm, marks[0])
+    y = intervals(c, y + 6, today, nm, marks[0])
 
     if tomorrow:
         t = now.date().toordinal() + 1
@@ -226,8 +232,8 @@ def render_card(name, now, today, tomorrow):
         y += 14
         c.text(PAD, y, f"Завтра, {td.day} {MONTHS[td.month - 1]}", 15, 600)
         y += 30
-        y = hours_grid(c, y, tomorrow, None)
-        y = intervals(c, y + 6, tomorrow, None)
+        y = hours_grid(c, y, tomorrow, None, marks[1])
+        y = intervals(c, y + 6, tomorrow, None, marks[1])
 
     c.img = c.img.crop((0, 0, W * S, int((y + 8) * S)))
     buf = io.BytesIO()

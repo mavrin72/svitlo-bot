@@ -358,20 +358,52 @@ def pick(xs, **kw):
     return random.choice(xs).format(**kw)
 
 
+def span_changes(old, new):
+    """Список людських фраз: що сталося з кожним вимкненням."""
+    o, n = off_spans(old), off_spans(new)
+    lines, used = [], set()
+    for c, d in n:
+        if (c, d) in o:
+            used.add((c, d))
+            continue
+        ov = [(a, b) for a, b in o if a < d and c < b]
+        used.update(ov)
+        if len(ov) == 1:
+            a, b = ov[0]
+            ph = []
+            if c != a:
+                ph.append(f"вимкнуть {'пізніше' if c > a else 'раніше'} — о {hm(c)}, а не о {hm(a)}")
+            if d != b:
+                ph.append(f"дадуть {'раніше' if d < b else 'пізніше'} — о {hm(d)}, а не о {hm(b)}")
+            lines += ph
+        elif ov:
+            lines.append(f"було {', '.join(f'{hm(a)}–{hm(b)}' for a, b in ov)} → стало {hm(c)}–{hm(d)}")
+        else:
+            lines.append(f"нове вимкнення {hm(c)}–{hm(d)}")
+    for a, b in o:
+        if (a, b) not in used and not any(a < d and c < b for c, d in n):
+            lines.append(f"скасували вимкнення {hm(a)}–{hm(b)}")
+    return lines
+
+
+def change_mask(old, new):
+    return "".join("1" if x != y else "0" for x, y in zip(old, new)) if old and new else None
+
+
 def change_text(it, region, queue, old_days, new_days, now):
-    """Що саме змінилось у графіку черги — людською мовою, з коментарем жаби."""
+    """Що саме змінилось у графіку черги — по пунктах, з коментарем жаби."""
     head = f"<b>{html_escape(disp(region, queue, it.get('title')))}</b>"
     parts = []
     for d in sorted(new_days):
         old, new = old_days.get(d), new_days[d]
         if not old or not new or old == new:
             continue
-        when = "сьогодні" if d == now.date().isoformat() else "завтра"
-        fmt = lambda row: ", ".join(f"{hm(a)}–{hm(b)}" for a, b in off_spans(row)) or "без відключень"  # noqa: E731
+        when = "Сьогодні" if d == now.date().isoformat() else "Завтра"
+        lines = span_changes(old, new) or ["змінились дрібниці"]
         diff = (old.count("1") - new.count("1")) * 30  # + більше світла
         note = (pick(MORE_LIGHT, d=fmt_delta(timedelta(minutes=diff))) if diff > 0 else
                 pick(LESS_LIGHT, d=fmt_delta(timedelta(minutes=-diff))) if diff < 0 else pick(SAME_LIGHT))
-        parts.append(f"{when}: було {fmt(old)}\nстало {fmt(new)}\n<i>{note}.</i>")
+        parts.append(f"{when}:\n" + "\n".join("• " + x for x in lines) + f"\n<i>{note}.</i>")
     return head + ("\n" + "\n".join(parts) if parts else "")
 
 
@@ -401,19 +433,19 @@ def send_widget(chat_id, region, queue, now, title=None, footer="", keyboard=Non
 WIDGET_OFF = False
 
 
-def send_image_card(chat_id, region, queue, now, title=None, footer="", keyboard=None):
+def send_image_card(chat_id, region, queue, now, title=None, footer="", keyboard=None, marks=(None, None)):
     """Віджет-картинкою: те саме, що й widget.html, але PNG (віджети Telegram поки закриті для ботів)."""
     try:
         from render import render_card
         d = json.loads(widget_data(region, queue, now, title))
-        png = render_card(d["n"], now, d["s"][0], d["s"][1])
+        png = render_card(d["n"], now, d["s"][0], d["s"][1], marks)
     except Exception as e:
         print(f"render failed: {e!r}")
         return {"ok": False, "description": f"render: {e!r}"}
     return send_photo(chat_id, png, widget_caption(region, queue, now, title) + footer, keyboard)
 
 
-def send_grid_cards(chat_id, pairs, now, caption="", sub=None):
+def send_grid_cards(chat_id, pairs, now, caption="", sub=None, marks=None):
     r = None
     if caption:
         r = send(chat_id, caption)
@@ -430,7 +462,9 @@ def send_grid_cards(chat_id, pairs, now, caption="", sub=None):
         if not r.get("ok") and r.get("error_code") != 403:  # клієнт/сервер без віджетів — кнопкова сітка
             if r.get("description"):
                 print(f"sendWidget failed: {r.get('error_code')} {r.get('description')}")
-            r = send_image_card(chat_id, region, queue, now, title, footer, kb)
+            mk = (marks or {}).get((region.get("cpu"), queue)) or {}
+            r = send_image_card(chat_id, region, queue, now, title, footer, kb,
+                                tuple(mk.get((now + timedelta(days=o)).date().isoformat()) for o in (0, 1)))
             if not r.get("ok"):
                 text, kb = grid_card(region, queue, now)
                 r = send(chat_id, text, kb)
@@ -798,6 +832,24 @@ def new_commit_deployed():
         return False
 
 
+def dispatch_next():
+    """Ставить у чергу наступний запуск workflow. Розклад GitHub (cron) може мовчати годинами,
+    тож бот сам передає зміну: новий запуск чекає в черзі (concurrency) і стартує, щойно цей закінчиться."""
+    repo, token = os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_TOKEN")
+    if not (repo and token):
+        return
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/actions/workflows/bot.yml/dispatches",
+        data=json.dumps({"ref": "main"}).encode(), method="POST",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                 "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            print(f"next run queued: {r.status}")
+    except Exception as e:
+        print(f"dispatch failed: {e!r}")
+
+
 # ---------------------------------------------------------------- обробка повідомлень
 
 def handle_updates(state, regions, now, wait=0):
@@ -1047,7 +1099,7 @@ def notify(state, regions, now):
         c = cfg(sub)
         night = is_night(c, now)
         muted = night and c["nmode"] == "mute"
-        changed_pairs, appeared_pairs, warnings, diffs = [], [], [], []
+        changed_pairs, appeared_pairs, warnings, diffs, marks = [], [], [], [], {}
         for it in sub["items"]:
             if it["region"] not in regions:
                 continue
@@ -1062,6 +1114,7 @@ def notify(state, regions, now):
                 if c["chg"]:
                     changed_pairs.append((region, queue))
                     diffs.append(change_text(it, region, queue, old_days, new_days, now))
+                    marks[(it["region"], queue)] = {d: change_mask(old_days.get(d), v) for d, v in new_days.items()}
             elif old and any(d not in old for d in h if d > today):
                 if c["tmr"]:
                     appeared_pairs.append((region, queue))
@@ -1104,7 +1157,7 @@ def notify(state, regions, now):
                 results.append(send(chat_id, "\n\n".join(warnings)))
             if changed_pairs:
                 results.append(send_grid_cards(chat_id, changed_pairs, now,
-                                               f"<b>{pick(CHANGED_HEAD)}</b>\n\n" + "\n\n".join(diffs), sub))
+                                               f"<b>{pick(CHANGED_HEAD)}</b>\n\n" + "\n\n".join(diffs), sub, marks))
             if appeared_pairs:
                 results.append(send_grid_cards(chat_id, appeared_pairs, now,
                                                f"<b>{pick(TOMORROW_HEAD)}</b>", sub))
@@ -1177,6 +1230,7 @@ def main():
         last_notify = last_data = last_check = time.time()
         setup_bot(state)
         notify(state, regions, datetime.now(TZ))
+        dispatch_next()  # після першого успішного кола: якщо код падає на старті, ланцюжок не крутиться
         while time.time() < deadline:
             handle_updates(state, regions, datetime.now(TZ), wait=25)
             save_state(state)
