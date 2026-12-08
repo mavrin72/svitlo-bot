@@ -315,6 +315,43 @@ def day_str(region, queue, date):
                    for i in range(48))
 
 
+def row_to_slots(row):
+    return {f"{i // 2:02d}:{30 * (i % 2):02d}": (OFF if ch == "1" else 1) for i, ch in enumerate(row) if ch != "-"}
+
+
+def sanitize(regions, state, now):
+    """Захист від збою джерела: обленерго не переписує минуле. Якщо «сьогоднішній» графік раптом
+    відрізняється від останнього правильного в годинах, що вже минули, — це не зміна, а збій
+    (так джерело поклало графік на завтра під сьогоднішню дату). Тоді лишаємо правильний сьогоднішній,
+    а підозрілий, якщо завтрашнього ще немає, вважаємо завтрашнім."""
+    good = state.setdefault("good", {})
+    today = now.date().isoformat()
+    tmr = (now + timedelta(days=1)).date().isoformat()
+    past = max(0, (now.hour * 60 + now.minute - 60) // 30)  # пів годин, що точно минули (з запасом 1 год)
+    watched = {(it["region"], it["queue"]) for sub in state.get("subs", {}).values() for it in sub.get("items", [])}
+    fresh = {}
+    for cpu, q in watched:
+        region = regions.get(cpu)
+        if not region:
+            continue
+        key = f"{cpu}|{q}"
+        g = {d: v for d, v in good.get(key, {}).items() if d >= today}
+        src_t, ok_t = day_str(region, q, today), g.get(today)
+        if src_t and ok_t and src_t != ok_t and any(src_t[i] != ok_t[i] for i in range(past)):
+            print(f"suspicious data: {cpu} {q} rewrites the past of {today} — keeping the last good schedule")
+            sched = region.setdefault("schedule", {}).setdefault(q, {})
+            if tmr not in sched:
+                sched[tmr] = sched[today]
+            sched[today] = row_to_slots(ok_t)
+        for d in (today, tmr):
+            v = day_str(region, q, d)
+            if v:
+                g[d] = v
+        fresh[key] = g
+    state["good"] = fresh
+    return regions
+
+
 def off_spans(row):
     out, s0 = [], None
     for i, ch in enumerate(row + "0"):
@@ -416,6 +453,8 @@ def widget_caption(region, queue, now, title=None):
     st = "Світла немає" if cur else "Світло є"
     if nxt:
         st += f" до {nxt:%H:%M} · ще {fmt_delta(nxt - now)}"
+    elif not slots(region, queue, (now + timedelta(days=1)).date().isoformat()):
+        st += " до кінця доби · графіка на завтра ще немає"
     iv = day_intervals(region, queue, now.date())
     offs = [x for x in (iv or []) if x[2]]
     tail = ("\nСьогодні без світла: " + ", ".join(f"{hm(a)}–{hm(b)}" for a, b, _ in offs)) if offs else ""
@@ -1222,7 +1261,7 @@ def main():
         fixed_now = datetime.fromisoformat(sys.argv[2]).replace(tzinfo=TZ)
     now = fixed_now or datetime.now(TZ)
 
-    regions = load_data()
+    regions = sanitize(load_data(), state, now)
     loop_min = int(os.environ.get("LOOP_MINUTES", "0"))
     if loop_min and TOKEN and not fixed_now:
         # довгий режим: слухаємо Telegram у реальному часі (long polling)
@@ -1236,7 +1275,7 @@ def main():
             save_state(state)
             if time.time() - last_data > 300:
                 try:
-                    regions = load_data()
+                    regions = sanitize(load_data(), state, datetime.now(TZ))
                 except Exception as e:
                     print(f"load_data failed: {e!r}")
                 last_data = time.time()

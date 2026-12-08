@@ -210,8 +210,9 @@ def render_card(name, now, today, tomorrow, marks=(None, None)):
                      + " о ", 300), (hm(nx), 600)]
             sub = ("Зараз світла немає · " if cur == "1" else "Зараз світло є · ") + "через " + dur(nx - nm)
         else:
-            hero = [("Світла немає" if cur == "1" else "Світло є", 300)]
-            sub = "До кінця графіка без змін"
+            hero = [("Світла немає" if cur == "1" else "Світло є", 300)] + (
+                [(" до ", 300), ("24:00", 600)] if not tomorrow else [])
+            sub = "Графіка на завтра ще немає" if not tomorrow else "До кінця графіка без змін"
     hs = 23
     while hs > 16 and sum(c.width(s, hs, wt) for s, wt in hero) > W - 2 * PAD - 52:
         hs -= .5
