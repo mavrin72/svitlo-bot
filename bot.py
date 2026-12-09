@@ -319,6 +319,47 @@ def row_to_slots(row):
     return {f"{i // 2:02d}:{30 * (i % 2):02d}": (OFF if ch == "1" else 1) for i, ch in enumerate(row) if ch != "-"}
 
 
+# області, які джерело інколи не віддає зовсім: щоб вони не зникали зі списку
+KNOWN_REGIONS = {"kiivska-oblast": "Київська область", "odeska-oblast": "Одеська область",
+                 "dnipropetrovska-oblast": "Дніпропетровська область", "vinnitska-oblast": "Вінницька область"}
+DEFAULT_QUEUES = [f"{a}.{b}" for a in range(1, 7) for b in (1, 2)]
+
+
+def merge_cached(regions, state, now):
+    """Джерело віддає «останнє повідомлення»: області то зникають, то з'являються (вчора були Київська,
+    Одеська, Дніпропетровська — сьогодні їх немає). Тож тримаємо останній відомий графік кожної
+    області й черги і підставляємо його, коли в свіжих даних області чи дати немає."""
+    cache = state.setdefault("rcache", {})
+    today = now.date().isoformat()
+    for cpu, name in KNOWN_REGIONS.items():
+        cache.setdefault(cpu, {"sched": {}, "name_ua": name, "seen": today})
+    for cpu, region in regions.items():
+        ent = cache.setdefault(cpu, {"sched": {}})
+        ent.update(name_ua=region.get("name_ua", cpu), emergency=region.get("emergency", False), seen=today)
+        for q, days in region.get("schedule", {}).items():
+            for d in days:
+                row = day_str(region, q, d)
+                if row and d >= today:
+                    ent["sched"].setdefault(q, {})[d] = row
+    for cpu, ent in list(cache.items()):
+        for q in list(ent["sched"]):
+            ent["sched"][q] = {d: v for d, v in ent["sched"][q].items() if d >= today}
+            if not ent["sched"][q]:
+                del ent["sched"][q]
+        if cpu not in KNOWN_REGIONS and ent.get("seen", today) < (now - timedelta(days=14)).date().isoformat():
+            del cache[cpu]  # область давно не з'являлась — забуваємо
+            continue
+        region = regions.get(cpu)
+        if region is None:
+            region = regions[cpu] = {"cpu": cpu, "name_ua": ent["name_ua"], "emergency": False,
+                                     "schedule": {}, "cached": True}
+        sched = region.setdefault("schedule", {})
+        for q, days in ent["sched"].items():
+            for d, row in days.items():
+                sched.setdefault(q, {}).setdefault(d, row_to_slots(row))
+    return regions
+
+
 def sanitize(regions, state, now):
     """Захист від збою джерела: обленерго не переписує минуле. Якщо «сьогоднішній» графік раптом
     відрізняється від останнього правильного в годинах, що вже минули, — це не зміна, а збій
@@ -622,17 +663,24 @@ def send_cards(chat_id, sub, regions, now, caption=""):
 
 # ---------------------------------------------------------------- клавіатури й тексти
 
+UA_ABC = "абвгґдеєжзиіїйклмнопрстуфхцчшщьюя"
+
+
+def ua_key(text):
+    return [UA_ABC.find(ch) if ch in UA_ABC else 100 + ord(ch) for ch in text.lower()]
+
+
 def region_keyboard(regions, sub):
     mine = {it["region"] for it in sub["items"]}
     btns = [{"text": ("✓ " if cpu in mine else "") + short_name(r), "callback_data": f"r:{cpu}"}
-            for cpu, r in regions.items()]
+            for cpu, r in sorted(regions.items(), key=lambda x: ua_key(short_name(x[1])))]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
     rows.append([{"text": "Готово", "callback_data": "done", "style": "primary"}])
     return rows
 
 
 def queue_keyboard(cpu, region, sub):
-    qs = sorted(region.get("schedule", {}).keys(), key=lambda q: [int(x) for x in q.split(".")])
+    qs = sorted(region.get("schedule", {}).keys() or DEFAULT_QUEUES, key=lambda q: [int(x) for x in q.split(".")])
     btns = [{"text": ("✓ " if find_item(sub, cpu, q) is not None else "") + q,
              "callback_data": f"t:{cpu}:{q}"} for q in qs]
     rows = [btns[i:i + 4] for i in range(0, len(btns), 4)]
@@ -1070,8 +1118,11 @@ def handle_callback(cq, subs, regions, now):
     elif data.startswith("r:"):
         cpu = data[2:]
         if cpu in regions:
+            empty = not regions[cpu].get("schedule")
             edit(chat_id, mid, queue_keyboard(cpu, regions[cpu], sub),
-                 f"<b>{regions[cpu]['name_ua']}</b>\nОбери черги — можна кілька.")
+                 f"<b>{regions[cpu]['name_ua']}</b>\n" + (
+                     "Графіка зараз немає в джерелі. Обери чергу — квакну, щойно з'явиться." if empty
+                     else "Обери черги — можна кілька."))
     elif data.startswith("t:"):
         _, cpu, queue = data.split(":", 2)
         if cpu in regions:
@@ -1261,7 +1312,7 @@ def main():
         fixed_now = datetime.fromisoformat(sys.argv[2]).replace(tzinfo=TZ)
     now = fixed_now or datetime.now(TZ)
 
-    regions = sanitize(load_data(), state, now)
+    regions = sanitize(merge_cached(load_data(), state, now), state, now)
     loop_min = int(os.environ.get("LOOP_MINUTES", "0"))
     if loop_min and TOKEN and not fixed_now:
         # довгий режим: слухаємо Telegram у реальному часі (long polling)
@@ -1275,7 +1326,8 @@ def main():
             save_state(state)
             if time.time() - last_data > 300:
                 try:
-                    regions = sanitize(load_data(), state, datetime.now(TZ))
+                    t = datetime.now(TZ)
+                    regions = sanitize(merge_cached(load_data(), state, t), state, t)
                 except Exception as e:
                     print(f"load_data failed: {e!r}")
                 last_data = time.time()
