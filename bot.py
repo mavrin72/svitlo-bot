@@ -206,6 +206,14 @@ def hm(minutes):
     return f"{minutes // 60:02d}:{minutes % 60:02d}"
 
 
+def span(a, b):
+    return f"{hm(a)}–{'24:00' if b == 1440 else hm(b)}"
+
+
+def until(dt):
+    return "до опівночі" if dt.hour == 0 and dt.minute == 0 else f"до {dt:%H:%M}"
+
+
 MONTHS = ["січ.", "лют.", "бер.", "квіт.", "трав.", "черв.", "лип.", "серп.", "вер.", "жовт.", "лист.", "груд."]
 
 
@@ -406,22 +414,10 @@ def off_spans(row):
 
 # ---------------------------------------------------------------- голос жаби
 
-CHANGED_HEAD = [
-    "Обленерго знову взяло олівець",
-    "Графік переписали. Жаба перевірила — правда",
-    "Обленерго передумало. Знову",
-    "Новий графік. Старий можна підкласти під ніжку столу",
-    "Ква-тривога: графік змінився",
-]
-TOMORROW_HEAD = [
-    "Є графік на завтра — можна планувати прання",
-    "Завтрашній графік приплив",
-    "Обленерго вже знає, що буде завтра. Тепер і ти",
-]
-NIGHT_HEAD = [
-    "Поки всі спали, обленерго не спало",
-    "Нічна зміна в обленерго попрацювала",
-]
+CHANGED_HEAD = ["Графік переписали", "Обленерго передумало", "Ква-тривога: новий графік",
+                "Графік знову інший"]
+TOMORROW_HEAD = ["Є графік на завтра", "Завтра — ось так", "Графік на завтра приплив"]
+NIGHT_HEAD = ["За ніч графік змінився", "Вночі обленерго не спало"]
 MORE_LIGHT = ["+{d} світла. Жаба танцює", "Світла більше на {d}. Неочікувано щедро",
               "+{d} світла. Хтось там нагорі подобрішав"]
 LESS_LIGHT = ["Світла менше на {d}. Заряджай повербанки", "−{d} світла. Жаба сумно квакає",
@@ -452,15 +448,16 @@ def span_changes(old, new):
             if c != a:
                 ph.append(f"вимкнуть {'пізніше' if c > a else 'раніше'} — о {hm(c)}, а не о {hm(a)}")
             if d != b:
-                ph.append(f"дадуть {'раніше' if d < b else 'пізніше'} — о {hm(d)}, а не о {hm(b)}")
+                ph.append(f"дадуть {'раніше' if d < b else 'пізніше'} — "
+                          f"{'опівночі' if d == 1440 else 'о ' + hm(d)}, а не {'опівночі' if b == 1440 else 'о ' + hm(b)}")
             lines += ph
         elif ov:
-            lines.append(f"було {', '.join(f'{hm(a)}–{hm(b)}' for a, b in ov)} → стало {hm(c)}–{hm(d)}")
+            lines.append(f"було {', '.join(span(a, b) for a, b in ov)} → стало {span(c, d)}")
         else:
-            lines.append(f"нове вимкнення {hm(c)}–{hm(d)}")
+            lines.append(f"нове вимкнення {span(c, d)}")
     for a, b in o:
         if (a, b) not in used and not any(a < d and c < b for c, d in n):
-            lines.append(f"скасували вимкнення {hm(a)}–{hm(b)}")
+            lines.append(f"скасували вимкнення {span(a, b)}")
     return lines
 
 
@@ -485,35 +482,47 @@ def change_text(it, region, queue, old_days, new_days, now):
     return head + ("\n" + "\n".join(parts) if parts else "")
 
 
-def widget_caption(region, queue, now, title=None):
-    """Текстовий підпис: його видно в списку чатів, у сповіщенні й там, де віджетів ще немає."""
+def status_line(region, queue, now):
     cur, nxt = current_and_next(region, queue, now)
-    head = f"<b>{html_escape(disp(region, queue, title))}</b>"
     if cur is None:
-        return head + "\nГрафіка поки немає"
+        return "Графіка поки немає"
     st = "Світла немає" if cur else "Світло є"
     if nxt:
-        st += f" до {nxt:%H:%M} · ще {fmt_delta(nxt - now)}"
-    elif not slots(region, queue, (now + timedelta(days=1)).date().isoformat()):
-        st += " до кінця доби · графіка на завтра ще немає"
-    iv = day_intervals(region, queue, now.date())
-    offs = [x for x in (iv or []) if x[2]]
-    tail = ("\nСьогодні без світла: " + ", ".join(f"{hm(a)}–{hm(b)}" for a, b, _ in offs)) if offs else ""
-    return f"{head}\n{st}{tail}"
+        return f"{st} {until(nxt)}"
+    if not slots(region, queue, (now + timedelta(days=1)).date().isoformat()):
+        return f"{st} до опівночі, далі графіка ще немає"
+    return st
 
 
-def send_widget(chat_id, region, queue, now, title=None, footer="", keyboard=None):
+def widget_caption(region, queue, now, title=None, note=None, head=None):
+    """Підпис під картинкою — коротко, без повтору того, що й так видно на картинці."""
+    lines = [f"<b>{html_escape(head)}</b>"] if head else []
+    lines.append(note or f"<b>{html_escape(disp(region, queue, title))}</b>\n{status_line(region, queue, now)}")
+    return "\n\n".join(lines) if head and note else "\n".join(lines)
+
+
+def tomorrow_text(region, queue, title, now):
+    head = f"<b>{html_escape(disp(region, queue, title))}</b>"
+    row = day_str(region, queue, (now + timedelta(days=1)).date().isoformat())
+    spans = off_spans(row) if row else []
+    if not spans:
+        return head + "\nЗавтра без відключень. Ква!"
+    tot = sum(b - a for a, b in spans)
+    return head + f"\nЗавтра без світла {fmt_delta(timedelta(minutes=tot))}: " + ", ".join(span(a, b) for a, b in spans)
+
+
+def send_widget(chat_id, region, queue, now, title=None, caption="", keyboard=None):
     params = {}
     if keyboard:
         params["reply_markup"] = {"inline_keyboard": keyboard}
     return tg("sendWidget", chat_id=chat_id, html=widget_html(), chat_data=widget_data(region, queue, now, title),
-              caption=widget_caption(region, queue, now, title) + footer, parse_mode="HTML", **params)
+              caption=caption, parse_mode="HTML", **params)
 
 
 WIDGET_OFF = False
 
 
-def send_image_card(chat_id, region, queue, now, title=None, footer="", keyboard=None, marks=(None, None)):
+def send_image_card(chat_id, region, queue, now, title=None, caption="", keyboard=None, marks=(None, None)):
     """Віджет-картинкою: те саме, що й widget.html, але PNG (віджети Telegram поки закриті для ботів)."""
     try:
         from render import render_card
@@ -522,32 +531,36 @@ def send_image_card(chat_id, region, queue, now, title=None, footer="", keyboard
     except Exception as e:
         print(f"render failed: {e!r}")
         return {"ok": False, "description": f"render: {e!r}"}
-    return send_photo(chat_id, png, widget_caption(region, queue, now, title) + footer, keyboard)
+    return send_photo(chat_id, png, caption, keyboard)
 
 
-def send_grid_cards(chat_id, pairs, now, caption="", sub=None, marks=None):
-    r = None
-    if caption:
-        r = send(chat_id, caption)
+def send_grid_cards(chat_id, pairs, now, head="", sub=None, marks=None, notes=None, footer=True):
+    """Картки графіка. Заголовок іде в підпис першої картки (одне повідомлення, а не два),
+    під останньою — кнопки, а для /now ще й рядок про сповіщення."""
     global WIDGET_OFF
+    r = None
     for n, (region, queue) in enumerate(pairs):
         title = item_title(sub, region, queue)
-        # під останньою карткою — коротко про сповіщення й кнопки, замість окремої довідки
+        key = (region.get("cpu"), queue)
         last = sub is not None and n == len(pairs) - 1
-        footer = "\n\n<i>" + short_summary(sub) + "</i>" if last else ""
+        cap = widget_caption(region, queue, now, title, (notes or {}).get(key), head if n == 0 else None)
+        if last and footer:
+            cap += "\n\n<i>" + short_summary(sub) + "</i>"
         kb = card_keyboard() if last else None
-        r = {"ok": False} if WIDGET_OFF else send_widget(chat_id, region, queue, now, title, footer, kb)
+        r = {"ok": False} if WIDGET_OFF else send_widget(chat_id, region, queue, now, title, cap, kb)
         if "WIDGET_NOT_ALLOWED" in str(r.get("description")):
             WIDGET_OFF = True  # Telegram закрив віджети для ботів — більше не пробуємо до перезапуску
-        if not r.get("ok") and r.get("error_code") != 403:  # клієнт/сервер без віджетів — кнопкова сітка
+        if not r.get("ok") and r.get("error_code") != 403:
             if r.get("description"):
                 print(f"sendWidget failed: {r.get('error_code')} {r.get('description')}")
-            mk = (marks or {}).get((region.get("cpu"), queue)) or {}
-            r = send_image_card(chat_id, region, queue, now, title, footer, kb,
+            mk = (marks or {}).get(key) or {}
+            r = send_image_card(chat_id, region, queue, now, title, cap, kb,
                                 tuple(mk.get((now + timedelta(days=o)).date().isoformat()) for o in (0, 1)))
-            if not r.get("ok"):
-                text, kb = grid_card(region, queue, now)
-                r = send(chat_id, text, kb)
+            if not r.get("ok"):  # картинка не вийшла — кнопкова сітка
+                if n == 0 and head:
+                    send(chat_id, f"<b>{html_escape(head)}</b>")
+                text, gkb = grid_card(region, queue, now)
+                r = send(chat_id, text, gkb)
     return r
 
 
@@ -658,7 +671,7 @@ def send_cards(chat_id, sub, regions, now, caption=""):
     pairs = valid_pairs(sub, regions)
     if not pairs:
         return send(chat_id, "Спершу обери чергу — /start")
-    return send_grid_cards(chat_id, pairs, now, caption, sub)
+    return send_grid_cards(chat_id, pairs, now, caption, sub)  # caption — простий текст-заголовок
 
 
 # ---------------------------------------------------------------- клавіатури й тексти
@@ -1189,7 +1202,7 @@ def notify(state, regions, now):
         c = cfg(sub)
         night = is_night(c, now)
         muted = night and c["nmode"] == "mute"
-        changed_pairs, appeared_pairs, warnings, diffs, marks = [], [], [], [], {}
+        changed_pairs, appeared_pairs, warnings, diffs, marks = [], [], [], {}, {}
         for it in sub["items"]:
             if it["region"] not in regions:
                 continue
@@ -1203,7 +1216,7 @@ def notify(state, regions, now):
             if any(d in old and old[d] != v for d, v in h.items()):
                 if c["chg"]:
                     changed_pairs.append((region, queue))
-                    diffs.append(change_text(it, region, queue, old_days, new_days, now))
+                    diffs[(it["region"], queue)] = change_text(it, region, queue, old_days, new_days, now)
                     marks[(it["region"], queue)] = {d: change_mask(old_days.get(d), v) for d, v in new_days.items()}
             elif old and any(d not in old for d in h if d > today):
                 if c["tmr"]:
@@ -1242,15 +1255,16 @@ def notify(state, regions, now):
             SILENT = night and c["nmode"] == "silent"
             results = []
             if night_news:
-                results.append(send_grid_cards(chat_id, night_news, now, f"<b>{pick(NIGHT_HEAD)}</b>", sub))
+                results.append(send_grid_cards(chat_id, night_news, now, pick(NIGHT_HEAD), sub, footer=False))
             if warnings:
                 results.append(send(chat_id, "\n\n".join(warnings)))
             if changed_pairs:
-                results.append(send_grid_cards(chat_id, changed_pairs, now,
-                                               f"<b>{pick(CHANGED_HEAD)}</b>\n\n" + "\n\n".join(diffs), sub, marks))
+                results.append(send_grid_cards(chat_id, changed_pairs, now, pick(CHANGED_HEAD), sub, marks,
+                                               diffs, footer=False))
             if appeared_pairs:
-                results.append(send_grid_cards(chat_id, appeared_pairs, now,
-                                               f"<b>{pick(TOMORROW_HEAD)}</b>", sub))
+                notes = {(r_["cpu"], q): tomorrow_text(r_, q, item_title(sub, r_, q), now) for r_, q in appeared_pairs}
+                results.append(send_grid_cards(chat_id, appeared_pairs, now, pick(TOMORROW_HEAD), sub,
+                                               notes=notes, footer=False))
             if morning:
                 sub["morning_sent"] = today
                 results.append(send_cards(chat_id, sub, regions, now, "Ква, ранок. Ось що сьогодні зі світлом."))

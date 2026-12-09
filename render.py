@@ -162,7 +162,7 @@ def intervals(c, y, day, now_min, mark=None):
     y += 22
     x = PAD
     for a, b in rows:
-        s = f"{hm(a)}–{hm(b)}"
+        s = f"{hm(a)}–{'24:00' if b == 1440 else hm(b)}"
         w = c.width(s, 15, 500)
         if x + w > W - PAD:
             x, y = PAD, y + 22
@@ -206,8 +206,9 @@ def render_card(name, now, today, tomorrow, marks=(None, None)):
         allv = today + (tomorrow or "")
         nx = next((j * 30 for j in range(i0 + 1, len(allv)) if allv[j] != "-" and allv[j] != cur), None)
         if nx is not None:
-            hero = [(("Світло буде" if cur == "1" else "Світло вимкнуть") + (" завтра" if nx >= 1440 else "")
-                     + " о ", 300), (hm(nx), 600)]
+            verb = "Світло буде" if cur == "1" else "Світло вимкнуть"
+            hero = ([(verb + " ", 300), ("опівночі", 600)] if nx == 1440 else
+                    [(verb + (" завтра" if nx > 1440 else "") + " о ", 300), (hm(nx), 600)])
             sub = ("Зараз світла немає · " if cur == "1" else "Зараз світло є · ") + "через " + dur(nx - nm)
         else:
             hero = [("Світла немає" if cur == "1" else "Світло є", 300)] + (
